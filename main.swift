@@ -96,6 +96,87 @@ func systemProxyOn() -> Bool {
         .contains { (s[$0] as? Int) == 1 }
 }
 
+// MARK: - Firewall: block the internet while the IP is in Iran
+
+/// Root-owned copy of firewall.sh, runnable through sudo without a password (see firewall.sh).
+let helperPath = "/Library/PrivilegedHelperTools/iplocator-firewall"
+let sudoersPath = "/etc/sudoers.d/iplocator"
+
+@discardableResult
+func runHelper(_ args: [String]) -> (ok: Bool, out: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+    p.arguments = ["-n", helperPath] + args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do { try p.run() } catch { return (false, "\(error)") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus == 0,
+            String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+}
+
+/// The installed helper is the one this build ships, and sudo is allowed to run it.
+func helperUpToDate() -> Bool {
+    guard let bundled = Bundle.main.url(forResource: "iplocator-firewall", withExtension: nil),
+          let a = try? Data(contentsOf: bundled),
+          let b = FileManager.default.contents(atPath: helperPath) else { return false }
+    return a == b && FileManager.default.fileExists(atPath: sudoersPath)
+}
+
+/// Asks for the admin password once and installs the helper and its sudoers rule.
+/// Returns nil on success, "" if the user cancelled, or an error message.
+func installHelper() -> String? {
+    guard let bundled = Bundle.main.path(forResource: "iplocator-firewall", ofType: nil) else {
+        return "The firewall helper is missing from the app. Rebuild it with build.sh."
+    }
+    func lit(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+    let src = """
+    do shell script "/bin/bash " & quoted form of \(lit(bundled)) & " install " & quoted form of \(lit(NSUserName())) \
+    with prompt "IP Locator needs your password once, so it can block the internet while your IP is in Iran." \
+    with administrator privileges
+    """
+    var err: NSDictionary?
+    NSAppleScript(source: src)?.executeAndReturnError(&err)
+    if let err {
+        if (err[NSAppleScript.errorNumber] as? Int) == -128 { return "" }
+        return err[NSAppleScript.errorMessage] as? String ?? "Could not install the firewall helper."
+    }
+    return helperUpToDate() ? nil : "Could not install the firewall helper."
+}
+
+func isIPLiteral(_ s: String) -> Bool {
+    var a4 = in_addr(), a6 = in6_addr()
+    return inet_pton(AF_INET, s, &a4) == 1 || inet_pton(AF_INET6, s, &a6) == 1
+}
+
+/// IPs, CIDRs and host names (resolved now) to keep reachable while blocked.
+func resolveAddresses(_ text: String) -> [String] {
+    var out: [String] = []
+    for item in text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init) {
+        if item.contains("/") || isIPLiteral(item) { out.append(item); continue }
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(item, nil, &hints, &res) == 0, let first = res else { continue }
+        defer { freeaddrinfo(res) }
+        var p: UnsafeMutablePointer<addrinfo>? = first
+        while let cur = p {
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(cur.pointee.ai_addr, cur.pointee.ai_addrlen, &host, socklen_t(host.count),
+                           nil, 0, NI_NUMERICHOST) == 0 {
+                let s = String(cString: host)
+                if !s.contains("%"), !out.contains(s) { out.append(s) }
+            }
+            p = cur.pointee.ai_next
+        }
+    }
+    return out
+}
+
 // MARK: - Window
 
 final class DragView: NSView {
@@ -149,6 +230,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         get { defaults.bool(forKey: "inMenuBar") }
         set { defaults.set(newValue, forKey: "inMenuBar") }
     }
+    /// The shield button: block all outgoing traffic whenever the public IP is in Iran.
+    var blockInIran: Bool {
+        get { defaults.bool(forKey: "blockInIran") }
+        set { defaults.set(newValue, forKey: "blockInIran") }
+    }
+    /// Kept reachable while blocked (VPN servers), so the VPN can reconnect.
+    var allowedAddresses: String {
+        get { defaults.string(forKey: "allowedAddresses") ?? "" }
+        set { defaults.set(newValue, forKey: "allowedAddresses") }
+    }
+    var blocked = false
+    var needsReapply = false
+    var shieldButton: NSButton!
 
     func applicationDidFinishLaunching(_ n: Notification) {
         // Only one copy at a time (login agent + opening it by hand).
@@ -160,15 +254,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        // A block left on by an earlier run (crash, rebuild) is kept only if the option is still on.
+        if FileManager.default.fileExists(atPath: helperPath), runHelper(["status"]).out == "on" {
+            if blockInIran { blocked = true } else { runHelper(["unblock"]) }
+        }
         buildPanel()
         applyMode()
         refresh(force: true)
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
         monitor.pathUpdateHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.needsReapply = true }  // interfaces may have changed
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self?.refresh(force: true) }
         }
         monitor.start(queue: .global())
         if let dir = ProcessInfo.processInfo.environment["IPL_SNAPSHOT"] { snapshotAndExit(dir) }
+    }
+
+    /// Quitting gives the internet back: the block only lasts while the app is watching.
+    func applicationWillTerminate(_ n: Notification) {
+        if blocked { runHelper(["unblock"]) }
     }
 
     /// For screenshots: IPL_SNAPSHOT=<dir> writes full.png and compact.png with sample data, then quits.
@@ -226,12 +330,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sub.textColor = NSColor.white.withAlphaComponent(0.8)
         for l in [flagLabel, title, sub] { l.lineBreakMode = .byTruncatingTail; l.isSelectable = false }
 
+        // Long text (a long ISP name) is cut with "…" instead of widening the window past its limit:
+        // a forced-wider window used to creep to the right on every refresh.
+        for v in [title, sub] { v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         texts = NSStackView(views: [title, sub])
+        texts.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         texts.orientation = .vertical
         texts.alignment = .leading
         texts.spacing = 1
 
+        shieldButton = iconButton("shield", "Block the internet while the IP is in Iran", self, #selector(toggleBlock))
         buttons = NSStackView(views: [
+            shieldButton,
             iconButton("arrow.down.right.and.arrow.up.left", "Compact (double-click to expand)", self, #selector(toggleCompact)),
             iconButton("minus", "Minimize to menu bar", self, #selector(toMenuBar)),
             iconButton("xmark", "Quit IP Locator", NSApp, #selector(NSApplication.terminate(_:))),
@@ -275,6 +385,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : [(compact ? "Expand" : "Compact", #selector(toggleCompact)), ("Minimize to Menu Bar", #selector(toMenuBar)),
                ("Refresh", #selector(menuRefresh)), ("Copy IP", #selector(copyIP))]
         for (t, a) in items { menu.addItem(withTitle: t, action: a, keyEquivalent: "").target = self }
+        menu.addItem(.separator())
+        let block = menu.addItem(withTitle: "Block Internet in Iran", action: #selector(toggleBlock), keyEquivalent: "")
+        block.target = self
+        block.state = blockInIran ? .on : .off
+        menu.addItem(withTitle: "VPN Servers to Keep Open…", action: #selector(editAllowed), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit IP Locator", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         return menu
@@ -326,6 +441,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSPasteboard.general.setString(ip, forType: .string)
     }
 
+    // MARK: Block in Iran
+
+    @objc func toggleBlock() {
+        if blockInIran {
+            blockInIran = false
+            Task { @MainActor in
+                if blocked { await setBlocked(false) }
+                render()
+                refresh(force: true)
+            }
+            return
+        }
+        if !helperUpToDate() {
+            NSApp.activate(ignoringOtherApps: true)
+            if let err = installHelper() {
+                if !err.isEmpty { alert("Could not turn on blocking", err) }
+                return
+            }
+        }
+        blockInIran = true
+        render()
+        refresh(force: true)
+    }
+
+    @objc func editAllowed() {
+        let a = NSAlert()
+        a.messageText = "VPN servers to keep open"
+        a.informativeText = """
+        While the internet is blocked, only these addresses stay reachable, so your VPN can reconnect. \
+        Use IP addresses or host names, separated by spaces or commas.
+        """
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.stringValue = allowedAddresses
+        field.placeholderString = "vpn.example.com 203.0.113.7"
+        a.accessoryView = field
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        a.window.initialFirstResponder = field
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        allowedAddresses = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        needsReapply = true
+        refresh(force: true)
+    }
+
+    func alert(_ title: String, _ text: String) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
+    }
+
+    /// Turns the block on (or applies it again with the current interfaces and addresses) or off.
+    @MainActor @discardableResult
+    func setBlocked(_ on: Bool) async -> Bool {
+        if on && !blockInIran { return false }
+        let allow = allowedAddresses
+        let ok = await Task.detached {
+            on ? runHelper(["block"] + resolveAddresses(allow)).ok : runHelper(["unblock"]).ok
+        }.value
+        if ok { blocked = on; needsReapply = false }
+        render()
+        return ok
+    }
+
+    func showBlocked() {
+        show(.systemRed, flag: "⛔", title: "Internet blocked · Iran IP",
+             sub: "Turn on your VPN" + (lastIP.map { " · \($0)" } ?? ""))
+    }
+
     // MARK: Data
 
     func refresh(force: Bool = false) {
@@ -333,8 +519,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         checking = true
         Task { @MainActor in
             defer { checking = false }
+            if blocked && !blockInIran { await setBlocked(false) }
             let tunnel = vpnInterfaceUp() ? "VPN" : (systemProxyOn() ? "Proxy" : "Direct")
             guard let ip = await fetchPublicIP() else {
+                // While blocked, a failed check is expected: stay blocked until a check shows another country.
+                if blocked {
+                    if needsReapply { await setBlocked(true) }
+                    showBlocked()
+                    return
+                }
                 lastIP = nil; geo = nil
                 show(.systemRed, flag: "🌐", title: "No internet", sub: tunnel)
                 return
@@ -345,9 +538,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 geo = await fetchGeo(ip: ip)
             }
             guard let g = geo else {
+                if blocked { showBlocked(); return }
                 show(.systemYellow, flag: "🌐", title: "Location unknown", sub: "\(ip) · \(tunnel)")
                 return
             }
+            if blockInIran && g.countryCode.uppercased() == "IR" {
+                if !blocked || needsReapply {
+                    guard await setBlocked(true) else {
+                        show(.systemRed, flag: flag(g.countryCode), title: "Could not block the internet",
+                             sub: "\(g.ip) · turn the shield off and on again")
+                        return
+                    }
+                }
+                showBlocked()
+                return
+            }
+            if blocked { await setBlocked(false) }
             let place = g.city.isEmpty ? g.country : "\(g.country) · \(g.city)"
             let isp = g.isp.isEmpty ? "" : " · \(g.isp)"
             // Orange when traffic exits in your home country (not tunneled out), green otherwise.
@@ -366,6 +572,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func render() {
         dot.layer?.backgroundColor = color.cgColor
+        if let b = shieldButton {
+            b.image = NSImage(systemSymbolName: blockInIran ? "shield.fill" : "shield", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 10, weight: .bold))
+            b.contentTintColor = blocked ? .systemRed
+                : blockInIran ? .systemGreen : NSColor.white.withAlphaComponent(0.55)
+            b.toolTip = blocked ? "Internet blocked: your IP is in Iran. Click to stop blocking."
+                : blockInIran ? "On: the internet is blocked whenever your IP is in Iran. Click to turn off."
+                : "Off: click to block the internet whenever your IP is in Iran."
+        }
+        if !inMenuBar { panel.contentView?.menu = makeMenu() }
         panel.contentView?.toolTip = compact ? "\(title.stringValue)\n\(sub.stringValue)" : nil
         if let button = statusItem?.button {
             let str = NSMutableAttributedString(string: "●", attributes: [
@@ -386,8 +602,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fit = panel.contentView!.fittingSize
         let w = compact ? fit.width : min(max(fit.width, 180), 520)
         let old = panel.frame
-        panel.setFrame(NSRect(x: old.maxX - w, y: old.maxY - fit.height, width: w, height: fit.height),
-                       display: true)
+        var f = NSRect(x: old.maxX - w, y: old.maxY - fit.height, width: w, height: fit.height)
+        // Never off screen.
+        if let v = (panel.screen ?? NSScreen.main)?.visibleFrame {
+            f.origin.x = min(max(f.minX, v.minX), v.maxX - f.width)
+            f.origin.y = min(max(f.minY, v.minY), v.maxY - f.height)
+        }
+        panel.setFrame(f, display: true)
     }
 }
 

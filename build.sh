@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 NAME="IP Locator"
-VERSION="1.0.0"
+VERSION="1.1.0"
 FINAL="$HOME/Applications/$NAME.app"
 BUILD="$(mktemp -d)"
 # Assemble in a temp folder, then swap: overwriting a signed binary in place makes macOS kill it.
@@ -19,6 +19,8 @@ for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift -o "$BUILD/IPLocator-$arch"
 done
 lipo -create "$BUILD/IPLocator-arm64" "$BUILD/IPLocator-x86_64" -output "$APP/Contents/MacOS/IPLocator"
+# Firewall helper for "Block Internet in Iran"; the app installs it as root on first use.
+install -m 755 firewall.sh "$APP/Contents/Resources/iplocator-firewall"
 
 # Icon: render 1024px PNG, then every size macOS wants, then .icns.
 swiftc -O icon.swift -o "$BUILD/mkicon" 2>/dev/null

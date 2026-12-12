@@ -19,7 +19,8 @@ Compact mode, showing only the status dot and the flag:
 - Stays on top of other windows. Drag it anywhere; it remembers its position.
 - Three sizes: full, compact (dot and flag), or minimized to the menu bar (dot and flag next to the clock).
 - Starts at login if you want it to.
-- No dependencies, no API keys: one Swift file built with the Swift compiler that comes with Xcode Command Line Tools.
+- Optional kill switch: block all internet traffic whenever your IP is in Iran (see below).
+- No dependencies, no API keys: one Swift file and one shell script built with the Swift compiler that comes with Xcode Command Line Tools.
 
 ## Install
 
@@ -53,6 +54,7 @@ cd ip-locator
 | Minimize to the menu bar | The `–` button |
 | Bring the window back | Click the menu bar icon |
 | Refresh, copy IP | Right-click the window or the menu bar icon |
+| Block internet in Iran on / off | The shield button, or right-click → Block Internet in Iran |
 | Quit | The `✕` button, or right-click → Quit |
 
 ### Home country
@@ -61,6 +63,29 @@ The dot turns orange when your traffic exits in your home country, meaning it is
 
 ```bash
 defaults write local.iplocator homeCountry DE
+```
+
+### Block internet in Iran
+
+Click the shield button (or right-click → **Block Internet in Iran**). While it is on, the moment the app sees that your public IP is in Iran, for example because your VPN dropped, it stops all outgoing traffic from the Mac, so no app reaches the internet from an Iranian IP. When your VPN is back and the IP is in another country, traffic flows again by itself.
+
+- The shield is grey when off, green when on and watching, red while it is blocking.
+- The first time you turn it on, macOS asks for your password once. The app installs a small helper, `/Library/PrivilegedHelperTools/iplocator-firewall`, and a sudoers rule, `/etc/sudoers.d/iplocator`, so it can switch the macOS firewall (`pf`) on and off without asking again.
+- What stays open while blocked: traffic through VPN tunnels, your local network (router, printers, AirDrop), DNS and DHCP, and the addresses under right-click → **VPN Servers to Keep Open…**.
+- Add your VPN servers there (IP addresses or host names): a VPN app can only reconnect while blocked if its server is on that list. Without it, turn the shield off, connect the VPN, and turn the shield back on.
+- The check runs every 5 seconds and right after any network change, so there can be a few seconds between the VPN dropping and the block starting.
+- Quitting the app lifts the block. Restarting the Mac lifts it too.
+
+If you ever need the internet back by hand:
+
+```bash
+sudo pfctl -a com.apple/iplocator -F all
+```
+
+To remove the helper completely:
+
+```bash
+sudo /Library/PrivilegedHelperTools/iplocator-firewall uninstall
 ```
 
 ### Stop starting at login
@@ -80,6 +105,7 @@ rm ~/Library/LaunchAgents/local.iplocator.plist
 
 - `main.swift`: the whole app.
 - `icon.swift`: draws the app icon (`icon.png`).
+- `firewall.sh`: the firewall helper for blocking the internet in Iran.
 - `build.sh`: builds the universal app bundle, its icon, the optional login item and the release files.
 
 ## License
