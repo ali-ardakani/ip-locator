@@ -1,6 +1,8 @@
 // IP Locator: a small always-on-top window showing the public IP and its location.
 import Cocoa
 import Network
+import LocalAuthentication
+import UserNotifications
 
 struct Geo {
     var ip: String
@@ -162,6 +164,321 @@ func systemProxyOn() -> Bool {
         .contains { (s[$0] as? Int) == 1 }
 }
 
+/// Download and upload speed on the real network interfaces (Wi-Fi, Ethernet, USB tethering: en*).
+/// VPN tunnels are skipped: their traffic is already counted on the interface it leaves through.
+final class Throughput {
+    private var last: [String: (rx: UInt32, tx: UInt32)] = [:]
+    private var lastTime = Date()
+    private(set) var down: Double = 0  // bytes per second
+    private(set) var up: Double = 0
+    private(set) var ready = false
+
+    func sample() {
+        var now: [String: (rx: UInt32, tx: UInt32)] = [:]
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return }
+        defer { freeifaddrs(ifap) }
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = p {
+            let name = String(cString: cur.pointee.ifa_name)
+            if name.hasPrefix("en"), let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_LINK),
+               let data = cur.pointee.ifa_data {
+                let d = data.assumingMemoryBound(to: if_data.self).pointee
+                now[name] = (d.ifi_ibytes, d.ifi_obytes)
+            }
+            p = cur.pointee.ifa_next
+        }
+        let t = Date()
+        let dt = t.timeIntervalSince(lastTime)
+        if !last.isEmpty, dt > 0.2 {
+            var rx: UInt64 = 0, tx: UInt64 = 0
+            for (name, v) in now {
+                guard let o = last[name] else { continue }
+                rx += UInt64(v.rx &- o.rx)  // the counters are 32-bit and wrap around
+                tx += UInt64(v.tx &- o.tx)
+            }
+            down = Double(rx) / dt
+            up = Double(tx) / dt
+            ready = true
+        }
+        last = now
+        lastTime = t
+    }
+}
+
+
+// MARK: - Network changes and VPN servers
+
+/// Address-lookup services that have addresses of their own (not shared CDN addresses). They stay
+/// reachable while the internet is blocked, so the guard can still see which IP the Mac has.
+let lookupHosts = "ifconfig.me ipinfo.io api.ipapi.is ip-api.com"
+
+/// Proxy and tunnel VPN clients. The servers they are connected to stay reachable while the internet
+/// is blocked, so the VPN can come back (v2rayN runs xray, or sing-box for its TUN mode).
+let vpnCores = ["xray", "v2ray", "sing-box", "mihomo", "clash", "hysteria", "tuic", "naive", "trojan",
+                "sslocal", "ss-local", "brook", "tun2socks", "Hiddify", "HiddifyCli", "v2box", "openvpn", "wireguard-go"]
+
+/// Remote addresses the VPN client processes are connected (or connecting) to right now.
+func vpnServerAddresses() -> [String] {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+    p.arguments = ["-nP", "-i", "-a"] + vpnCores.flatMap { ["-c", $0] } + ["-F", "n"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return [] }
+    let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    p.waitUntilExit()
+    var addrs: [String] = []
+    for line in out.split(separator: "\n") where line.hasPrefix("n") && line.contains("->") {
+        guard let remote = line.components(separatedBy: "->").last else { continue }  // "1.2.3.4:443" or "[::1]:443"
+        var host = remote
+        if host.hasPrefix("["), let end = host.firstIndex(of: "]") {
+            host = String(host[host.index(after: host.startIndex)..<end])
+        } else if let colon = host.lastIndex(of: ":") {
+            host = String(host[..<colon])
+        }
+        guard isIPLiteral(host), !host.hasPrefix("127."), host != "::1", !host.lowercased().hasPrefix("fe80") else { continue }
+        if !addrs.contains(host) { addrs.append(host) }
+    }
+    return addrs
+}
+
+/// How the Mac is connected right now: interfaces with their IPv4 addresses, and the system proxy.
+/// When this changes, traffic may be leaving another way (Wi-Fi switch, VPN or its proxy on or off).
+func networkSignature() -> String {
+    var parts: [String] = []
+    var ifap: UnsafeMutablePointer<ifaddrs>?
+    if getifaddrs(&ifap) == 0, let first = ifap {
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = p {
+            let name = String(cString: cur.pointee.ifa_name)
+            if let a = cur.pointee.ifa_addr, a.pointee.sa_family == UInt8(AF_INET),
+               Int32(cur.pointee.ifa_flags) & IFF_UP != 0, !name.hasPrefix("lo") {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                getnameinfo(a, socklen_t(a.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+                parts.append("\(name)=\(String(cString: host))")
+            }
+            p = cur.pointee.ifa_next
+        }
+        freeifaddrs(ifap)
+    }
+    if let s = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
+        for k in ["HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPSEnable", "HTTPSProxy", "HTTPSPort",
+                  "SOCKSEnable", "SOCKSProxy", "SOCKSPort", "ProxyAutoConfigEnable", "ProxyAutoConfigURLString"] {
+            if let v = s[k] { parts.append("\(k)=\(v)") }
+        }
+    }
+    return parts.sorted().joined(separator: ";")
+}
+
+// MARK: - Apps to close while the IP is in Iran
+
+struct AppInfo {
+    let id: String
+    let name: String
+    let url: URL
+}
+
+/// Apps in the usual folders, plus any app running now, sorted by name.
+func installedApps() -> [AppInfo] {
+    let fm = FileManager.default
+    var dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
+                NSHomeDirectory() + "/Applications"]
+    // One level of plain folders inside /Applications (Utilities, vendor folders).
+    for d in (try? fm.contentsOfDirectory(atPath: "/Applications")) ?? [] where !d.hasSuffix(".app") && !d.hasPrefix(".") {
+        dirs.append("/Applications/" + d)
+    }
+    var seen = Set<String>()
+    var out: [AppInfo] = []
+    func add(_ url: URL) {
+        guard let id = Bundle(url: url)?.bundleIdentifier, !seen.contains(id),
+              id != Bundle.main.bundleIdentifier else { return }
+        seen.insert(id)
+        var name = fm.displayName(atPath: url.path)
+        if name.hasSuffix(".app") { name.removeLast(4) }
+        out.append(AppInfo(id: id, name: name, url: url))
+    }
+    for d in dirs {
+        for f in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".app") {
+            add(URL(fileURLWithPath: d).appendingPathComponent(f))
+        }
+    }
+    for r in NSWorkspace.shared.runningApplications where r.activationPolicy == .regular {
+        if let u = r.bundleURL { add(u) }
+    }
+    return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+}
+
+/// The checklist of apps in Settings, with a search field. Chosen apps are listed first.
+final class AppListController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    let all: [AppInfo]
+    var shown: [AppInfo]
+    var chosen: Set<String>
+    let onChange: (Set<String>) -> Void
+    let table = NSTableView()
+
+    init(chosen: Set<String>, onChange: @escaping (Set<String>) -> Void) {
+        let apps = installedApps()
+        all = apps.filter { chosen.contains($0.id) } + apps.filter { !chosen.contains($0.id) }
+        shown = all
+        self.chosen = chosen
+        self.onChange = onChange
+        super.init()
+        let col = NSTableColumn(identifier: .init("app"))
+        col.resizingMask = .autoresizingMask
+        table.addTableColumn(col)
+        table.headerView = nil
+        table.rowHeight = 26
+        table.usesAlternatingRowBackgroundColors = true
+        table.selectionHighlightStyle = .none
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.action = #selector(rowClicked)  // clicking the name ticks the box too
+    }
+
+    func controlTextDidChange(_ n: Notification) {
+        guard let q = (n.object as? NSSearchField)?.stringValue else { return }
+        shown = q.isEmpty ? all : all.filter { $0.name.localizedCaseInsensitiveContains(q) }
+        table.reloadData()
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let app = shown[row]
+        let box = NSButton(checkboxWithTitle: "", target: self, action: #selector(boxClicked(_:)))
+        box.state = chosen.contains(app.id) ? .on : .off
+        box.tag = row
+        let img = NSWorkspace.shared.icon(forFile: app.url.path)
+        img.size = NSSize(width: 18, height: 18)
+        let icon = NSImageView(image: img)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        let name = NSTextField(labelWithString: app.name)
+        name.lineBreakMode = .byTruncatingTail
+        let cell = NSStackView(views: [box, icon, name])
+        cell.spacing = 6
+        cell.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
+        return cell
+    }
+
+    @objc func boxClicked(_ b: NSButton) { set(row: b.tag, on: b.state == .on) }
+
+    @objc func rowClicked() {
+        let row = table.clickedRow
+        guard row >= 0, row < shown.count else { return }
+        set(row: row, on: !chosen.contains(shown[row].id))
+        table.reloadData(forRowIndexes: [row], columnIndexes: [0])
+    }
+
+    func set(row: Int, on: Bool) {
+        let id = shown[row].id
+        if on { chosen.insert(id) } else { chosen.remove(id) }
+        onChange(chosen)
+    }
+}
+
+func notify(_ text: String) {
+    guard Bundle.main.bundleIdentifier != nil else { return }
+    let center = UNUserNotificationCenter.current()
+    center.requestAuthorization(options: [.alert]) { ok, _ in
+        guard ok else { return }
+        let c = UNMutableNotificationContent()
+        c.title = "IP Locator"
+        c.body = text
+        center.add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+    }
+}
+
+// MARK: - Processes
+
+let shellPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+@discardableResult
+func run(_ path: String, _ args: [String], env: [String: String]? = nil) -> Int32 {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    if let env { p.environment = env }
+    p.standardInput = FileHandle.nullDevice
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return -1 }
+    p.waitUntilExit()
+    return p.terminationStatus
+}
+
+func processRunning(_ name: String, user: String? = nil) -> Bool {
+    run("/usr/bin/pgrep", (user.map { ["-u", $0] } ?? []) + ["-x", name]) == 0
+}
+
+/// All processes below `root` in the process tree, with their command names.
+func descendants(of root: pid_t) -> [(pid: pid_t, name: String)] {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/ps")
+    p.arguments = ["-axo", "pid=,ppid=,comm="]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    guard (try? p.run()) != nil else { return [] }
+    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    p.waitUntilExit()
+    var children: [pid_t: [(pid_t, String)]] = [:]
+    for line in out.split(separator: "\n") {
+        let f = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard f.count == 3, let pid = pid_t(f[0]), let ppid = pid_t(f[1]) else { continue }
+        children[ppid, default: []].append((pid, (String(f[2]) as NSString).lastPathComponent))
+    }
+    var result: [(pid: pid_t, name: String)] = []
+    var stack = [root]
+    while let cur = stack.popLast() {
+        for (pid, name) in children[cur] ?? [] { result.append((pid, name)); stack.append(pid) }
+    }
+    return result
+}
+
+/// Asks for the admin password once and runs the bundled `iplocator-vpn-root install`: it copies openconnect to a
+/// root-owned folder, pins `host`, and installs the helper and its sudoers rule.
+/// Returns nil on success, "" if the user cancelled, or an error message.
+func installDKHelper(host: String) -> String? {
+    let helper = DKPaths.bundled.appendingPathComponent("iplocator-vpn-root").path
+    guard FileManager.default.isExecutableFile(atPath: helper) else { return "The VPN files are missing from the app." }
+    func lit(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+    let src = """
+    do shell script quoted form of \(lit(helper)) & " install " & quoted form of \(lit(NSUserName())) \
+    & " " & quoted form of \(lit(host)) \
+    with prompt "IP Locator needs your password once, to install the VPN for \(host)." with administrator privileges
+    """
+    var err: NSDictionary?
+    NSAppleScript(source: src)?.executeAndReturnError(&err)
+    if let err {
+        if (err[NSAppleScript.errorNumber] as? Int) == -128 { return "" }
+        return err[NSAppleScript.errorMessage] as? String ?? "Could not install the VPN helper."
+    }
+    return nil
+}
+
+/// Ask for Touch ID (or the Mac password if Touch ID is not available).
+func touchID(_ reason: String, then done: @escaping (Bool, String) -> Void) {
+    // A menu-bar-only app must be active, or macOS may not show the prompt.
+    NSApp.activate(ignoringOtherApps: true)
+    let ctx = LAContext()
+    var err: NSError?
+    guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+        done(false, "Touch ID unavailable: \(err?.localizedDescription ?? "unknown")")
+        return
+    }
+    ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, e in
+        DispatchQueue.main.async { done(ok, e?.localizedDescription ?? "") }
+    }
+}
+
+enum DKState { case off, connecting, connected, disconnecting, failed }
+
 // MARK: - Firewall: block the internet while the IP is in Iran
 
 /// Root-owned copy of firewall.sh, runnable through sudo without a password (see firewall.sh).
@@ -219,7 +536,7 @@ func isIPLiteral(_ s: String) -> Bool {
     return inet_pton(AF_INET, s, &a4) == 1 || inet_pton(AF_INET6, s, &a6) == 1
 }
 
-/// What the kill switch decides and why, for when something goes wrong: ~/Library/Logs/IP Locator - guard.log
+/// What IP Guard decides and why, for when something goes wrong: ~/Library/Logs/IP Locator - guard.log
 let guardLog = NSHomeDirectory() + "/Library/Logs/IP Locator - guard.log"
 func glog(_ line: String) {
     let stamp = ISO8601DateFormatter().string(from: Date())
@@ -279,66 +596,40 @@ func resolveAddresses(_ text: String) -> [String] {
     return out
 }
 
-// MARK: - Network changes and VPN servers
-
-/// Address-lookup services that have addresses of their own (not shared CDN addresses). They stay
-/// reachable while the internet is blocked, so the guard can still see which IP the Mac has.
-let lookupHosts = "ifconfig.me ipinfo.io api.ipapi.is ip-api.com"
-
-/// Proxy and tunnel VPN clients. The servers they are connected to stay reachable while the internet
-/// is blocked, so the VPN can come back (v2rayN runs xray, or sing-box for its TUN mode).
-let vpnCores = ["xray", "v2ray", "sing-box", "mihomo", "clash", "hysteria", "tuic", "naive", "trojan",
-                "sslocal", "ss-local", "brook", "tun2socks", "Hiddify", "HiddifyCli", "v2box", "openvpn", "wireguard-go"]
-
-/// Remote addresses the VPN client processes are connected (or connecting) to right now.
-func vpnServerAddresses() -> [String] {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-    p.arguments = ["-nP", "-i", "-a"] + vpnCores.flatMap { ["-c", $0] } + ["-F", "n"]
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = FileHandle.nullDevice
-    guard (try? p.run()) != nil else { return [] }
-    let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    p.waitUntilExit()
-    var addrs: [String] = []
-    for line in out.split(separator: "\n") where line.hasPrefix("n") && line.contains("->") {
-        guard let remote = line.components(separatedBy: "->").last else { continue }  // "1.2.3.4:443" or "[::1]:443"
-        var host = remote
-        if host.hasPrefix("["), let end = host.firstIndex(of: "]") {
-            host = String(host[host.index(after: host.startIndex)..<end])
-        } else if let colon = host.lastIndex(of: ":") {
-            host = String(host[..<colon])
-        }
-        guard isIPLiteral(host), !host.hasPrefix("127."), host != "::1", !host.lowercased().hasPrefix("fe80") else { continue }
-        if !addrs.contains(host) { addrs.append(host) }
-    }
-    return addrs
-}
-
 // MARK: - Window
 
+// Window colors, light and dark: they follow the app's appearance (Settings → Appearance).
+func dyn(_ dark: NSColor, _ light: NSColor) -> NSColor {
+    NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light }
+}
+let fgColor = dyn(.white, .black)
+let fgSub = dyn(NSColor.white.withAlphaComponent(0.8), NSColor.black.withAlphaComponent(0.7))
+let fgDim = dyn(NSColor.white.withAlphaComponent(0.55), NSColor.black.withAlphaComponent(0.45))
+let bgColor = dyn(NSColor(white: 0.07, alpha: 0.94), NSColor(white: 0.97, alpha: 0.96))
+let borderColor = dyn(NSColor.white.withAlphaComponent(0.12), NSColor.black.withAlphaComponent(0.12))
+let chipColor = dyn(NSColor.white.withAlphaComponent(0.12), NSColor.black.withAlphaComponent(0.07))
+
 final class DragView: NSView {
-    var onDoubleClick: (() -> Void)?
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 { onDoubleClick?() } else { window?.performDrag(with: event) }
-    }
+    var onAppearanceChange: (() -> Void)?
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    override func viewDidChangeEffectiveAppearance() { onAppearanceChange?() }
 }
 
-func iconButton(_ symbol: String, _ tip: String, _ target: AnyObject, _ action: Selector) -> NSButton {
+func iconButton(_ symbol: String, _ tip: String, _ target: AnyObject, _ action: Selector,
+                size: CGFloat = 10) -> NSButton {
     let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)!
-        .withSymbolConfiguration(.init(pointSize: 10, weight: .bold))!
+        .withSymbolConfiguration(.init(pointSize: size, weight: .bold))!
     let b = NSButton(image: img, target: target, action: action)
     b.isBordered = false
-    b.contentTintColor = NSColor.white.withAlphaComponent(0.55)
+    b.contentTintColor = fgDim
     b.toolTip = tip
     b.translatesAutoresizingMaskIntoConstraints = false
-    b.widthAnchor.constraint(equalToConstant: 16).isActive = true
-    b.heightAnchor.constraint(equalToConstant: 16).isActive = true
+    b.widthAnchor.constraint(equalToConstant: max(16, size + 6)).isActive = true
+    b.heightAnchor.constraint(equalToConstant: max(16, size + 6)).isActive = true
     return b
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabViewDelegate {
     var panel: NSPanel!
     let dot = NSView()
     let flagLabel = NSTextField(labelWithString: "🌐")
@@ -346,7 +637,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let sub = NSTextField(labelWithString: "")
     var texts: NSStackView!
     var buttons: NSStackView!
-    var expandButton: NSButton!
+    // The menu that opens from the menu bar icon: the window's details at the top, then the actions.
+    let statusMenu = NSMenu()
+    let menuFlag = NSTextField(labelWithString: "🌐")
+    let menuTitle = NSTextField(labelWithString: "")
+    let menuSub = NSTextField(labelWithString: "")
+    let menuRates = NSTextField(labelWithString: "")
+    var menuInfo: NSStackView!
+    let throughput = Throughput()
+    var rateTimer: Timer?
+    let dkButton = NSButton(title: "", target: nil, action: nil)
+    let dkSpinner = NSProgressIndicator()
+    var dkState: DKState = .off
+    var dkProcess: Process?
+    var dkError = ""
+    var dkTimer: Timer?
+    let dkLog = NSHomeDirectory() + "/Library/Logs/IP Locator - vpn.log"
+    /// VPN server ("host", "host:port" or a URL), the button's name, and whether it uses 2FA (Settings → VPN).
+    var vpnServer: String {
+        get { defaults.string(forKey: "vpnServer") ?? "" }
+        set { defaults.set(newValue, forKey: "vpnServer") }
+    }
+    var vpnName: String {
+        get { (defaults.string(forKey: "vpnName")).flatMap { $0.isEmpty ? nil : $0 } ?? "VPN" }
+        set { defaults.set(newValue, forKey: "vpnName") }
+    }
+    var vpnTwoFactor: Bool {
+        get { defaults.bool(forKey: "vpnTwoFactor") }
+        set { defaults.set(newValue, forKey: "vpnTwoFactor") }
+    }
+    var dkHelperCurrent: Bool {
+        dkHelperUpToDate(bundled: DKPaths.bundled, installedDir: DKPaths.installed, helper: DKPaths.helper,
+                         sudoers: DKPaths.sudoers, host: serverHost(vpnServer))
+    }
     var statusItem: NSStatusItem?
     let monitor = NWPathMonitor()
     var lastIP: String?
@@ -356,10 +679,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var timer: Timer?
 
     let defaults = UserDefaults.standard
-    var compact: Bool {
-        get { defaults.bool(forKey: "compact") }
-        set { defaults.set(newValue, forKey: "compact") }
-    }
     /// Exit country that means "not tunneled out" (orange dot). Defaults to the Mac's region.
     /// Change: defaults write local.iplocator homeCountry DE
     var homeCountry: String {
@@ -369,6 +688,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         get { defaults.bool(forKey: "inMenuBar") }
         set { defaults.set(newValue, forKey: "inMenuBar") }
     }
+    /// Settings: how the app opens ("last", "window", "menuBar").
+    var startMode: String {
+        get { defaults.string(forKey: "startMode") ?? "last" }
+        set { defaults.set(newValue, forKey: "startMode") }
+    }
+    /// Settings: keep the menu bar icon also while the window is open.
+    var alwaysShowIcon: Bool {
+        get { defaults.bool(forKey: "alwaysShowIcon") }
+        set { defaults.set(newValue, forKey: "alwaysShowIcon") }
+    }
+    /// Settings: "system", "light" or "dark" (the default: the original look).
+    var theme: String {
+        get { defaults.string(forKey: "theme") ?? "dark" }
+        set { defaults.set(newValue, forKey: "theme") }
+    }
+    var settingsWindow: NSWindow?
+    var appList: AppListController?
+    var settingsTabs: NSTabView?
+    // Settings → VPN
+    let vpnNameField = NSTextField()
+    let vpnServerField = NSTextField()
+    let vpnUserField = NSTextField()
+    let vpnPasswordField = NSSecureTextField()
+    let vpnTwoFactorBox = NSButton(checkboxWithTitle: "The server asks for a 6-digit code (2FA)", target: nil, action: nil)
+    let vpnSecretField = NSSecureTextField()
+    let vpnCodeLabel = NSTextField(labelWithString: "")
+    let vpnStatus = NSTextField(wrappingLabelWithString: "")
+    var vpnPendingSecret: OTPAccount?   // from a scan or an image, until Save
+    var vpnCodeTimer: Timer?
+    var cameraScanner: QRCameraScanner?
+    var modePopup: NSPopUpButton?
+    var animating = false  // no resizing while the window flies to or from the menu bar
+    /// What IP Guard does while the IP is in Iran: "all" (the default) blocks the whole Mac, "apps" closes the chosen apps.
+    var blockMode: String {
+        get { defaults.string(forKey: "blockMode") ?? "all" }
+        set { defaults.set(newValue, forKey: "blockMode") }
+    }
+    /// Bundle ids of the apps to close.
+    var blockedApps: Set<String> {
+        get { Set(defaults.stringArray(forKey: "blockedApps") ?? []) }
+        set { defaults.set(Array(newValue).sorted(), forKey: "blockedApps") }
+    }
+    var appsBlocked = false
+    /// The internet is paused because the network changed, until the new IP is known.
+    var holding = false
+    var helperChain: Task<Bool, Never>?
+    var lastApplied = Date.distantPast
+    var netGen = 0  // counts network changes, to drop answers about a network that is already gone
+    var lastSignature = ""
+    var sawFirstPath = false
+    var learnTick = 0
+    /// Servers the VPN client was seen talking to: kept reachable while blocked.
+    var learnedServers: [String] {
+        get { defaults.stringArray(forKey: "learnedServers") ?? [] }
+        set { defaults.set(newValue, forKey: "learnedServers") }
+    }
+    var closedApps: [URL] = []  // reopened once the IP is outside Iran again
+    var appsObservation: NSKeyValueObservation?
+
     /// The shield button: block all outgoing traffic whenever the public IP is in Iran.
     var blockInIran: Bool {
         get { defaults.bool(forKey: "blockInIran") }
@@ -381,16 +759,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     var blocked = false
     var needsReapply = false
-    var helperChain: Task<Bool, Never>?
-    var lastApplied = Date.distantPast
-    var learnTimer: Timer?
-    var learnTick = 0
-    /// Servers the VPN client was seen talking to: kept reachable while blocked, so the VPN can come back.
-    var learnedServers: [String] {
-        get { defaults.stringArray(forKey: "learnedServers") ?? [] }
-        set { defaults.set(newValue, forKey: "learnedServers") }
-    }
-    var shieldButton: NSButton!
+    /// "IP Guard": a pill button like the VPN one, turns protection while the IP is in Iran on and off.
+    let guardButton = NSButton(title: "", target: nil, action: nil)
 
     func applicationDidFinishLaunching(_ n: Notification) {
         // Only one copy at a time (login agent + opening it by hand).
@@ -404,24 +774,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // A block left on by an earlier run (crash, rebuild) is kept only if the option is still on.
         if FileManager.default.fileExists(atPath: helperPath), runHelper(["status"]).out == "on" {
-            if blockInIran { blocked = true } else { runHelper(["unblock"]) }
+            if blockInIran { blocked = true; holding = true } else { runHelper(["unblock"]) }
+        }
+        // While apps are being kept closed, any of them that starts is closed again at once.
+        appsObservation = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
+            DispatchQueue.main.async { if self?.appsBlocked == true { self?.quitBlockedApps() } }
+        }
+        applyTheme()
+        switch startMode {
+        case "window": inMenuBar = false
+        case "menuBar": inMenuBar = true
+        default: break  // as it was when the app last quit
         }
         buildPanel()
         applyMode()
         refresh(force: true)
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
+        lastSignature = networkSignature()
+        // The path monitor only asks for a fresh check. It must not pause the internet: turning the
+        // firewall on or off makes it report a change too, and the pause would trigger itself forever.
+        // Pausing goes by networkSignature() (interfaces, addresses, proxy), which the firewall leaves alone.
         monitor.pathUpdateHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.needsReapply = true }  // interfaces may have changed
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self?.refresh(force: true) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if !self.sawFirstPath { self.sawFirstPath = true; return }  // the first call is the current state
+                if networkSignature() != self.lastSignature { self.networkChanged(); return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refresh(force: true) }
+            }
         }
         monitor.start(queue: .global())
-        // Learn the VPN servers: every 3 s while blocked (a reconnecting VPN may pick another), else every 15 s.
-        learnTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            guard let self, self.blockInIran else { return }
+        dkPoll()
+        dkTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.dkPoll() }
+        // Speed is sampled every second; .common keeps it ticking while the menu is open.
+        throughput.sample()
+        let rt = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.throughput.sample()
+            self.updateMenuInfo()
+            // Changes the path monitor does not report, like a VPN app switching the system proxy.
+            let sig = networkSignature()
+            if sig != self.lastSignature { self.networkChanged() }
+            // Learn the VPN servers: every 3 s while blocked (a reconnecting VPN may pick another), else every 15 s.
             self.learnTick += 1
-            if self.blocked || self.learnTick % 5 == 0 { self.learnServers() }
+            if self.blockInIran, self.blocked || self.learnTick % 15 == 0 { self.learnServers() }
         }
+        RunLoop.main.add(rt, forMode: .common)
+        rateTimer = rt
         if let dir = ProcessInfo.processInfo.environment["IPL_SNAPSHOT"] { snapshotAndExit(dir) }
+    }
+
+    /// Clicking the Dock icon shows the window, also when it was minimized to the menu bar.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return true
+    }
+
+    /// Minimize to the Dock, like any window (click the app or the window in the Dock to bring it back).
+    @objc func minimizeToDock() { panel.miniaturize(nil) }
+
+    /// Brings the window back from the Dock or from the menu bar.
+    @objc func showWindow() {
+        if panel.isMiniaturized { panel.deminiaturize(nil) }
+        if inMenuBar { fromMenuBar() } else { panel.orderFrontRegardless() }
     }
 
     /// Quitting gives the internet back: the block only lasts while the app is watching.
@@ -429,12 +843,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if blocked { runHelper(["unblock"]) }
     }
 
-    /// For screenshots: IPL_SNAPSHOT=<dir> writes full.png and compact.png with sample data, then quits.
+    /// Debug: write PNGs of the window and of the menu bar menu's details, then quit.
+    /// For the README screenshots: IPL_SNAPSHOT=<dir> writes PNGs of the window, the menu's details and Settings,
+    /// all with made-up sample data (never this Mac's own IP), then quits.
     func snapshotAndExit(_ dir: String) {
         timer?.invalidate()
         monitor.cancel()
-        inMenuBar = false; compact = false; applyMode()
-        show(.systemGreen, flag: flag("DE"), title: "Germany · Frankfurt am Main", sub: "203.0.113.42 · Example Hosting GmbH · VPN")
+        inMenuBar = false; applyMode()
+        let sample = { self.show(.systemGreen, flag: flag("DE"), title: "Germany · Frankfurt am Main",
+                                 sub: "203.0.113.42 · Example Hosting GmbH · VPN") }
+        sample()
         func snap(_ name: String) {
             let v = panel.contentView!
             v.layoutSubtreeIfNeeded()
@@ -442,20 +860,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             v.cacheDisplay(in: v.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            sample()
             snap("full")
-            self.toggleCompact(); snap("compact")
-            self.compact = false
+            self.dkState = .connecting; self.renderDK(); snap("busy")
+            self.updateMenuInfo()
+            let v = self.menuInfo!
+            v.appearance = NSAppearance(named: .aqua)
+            v.wantsLayer = true
+            v.layer?.backgroundColor = NSColor.white.cgColor
+            v.layoutSubtreeIfNeeded()
+            let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "\(dir)/menu.png"))
+            self.openSettings()
+            RunLoop.main.run(until: Date().addingTimeInterval(2))  // app icons load in the background
+            if let sv = self.settingsWindow?.contentView {
+                sv.layoutSubtreeIfNeeded()
+                let r = sv.bitmapImageRepForCachingDisplay(in: sv.bounds)!
+                sv.cacheDisplay(in: sv.bounds, to: r)
+                try? r.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "\(dir)/settings.png"))
+            }
+            self.settingsTabs?.selectTabViewItem(withIdentifier: "VPN")
+            self.vpnServerField.stringValue = "vpn.example.com:443"
+            self.vpnCodeLabel.stringValue = "123 456   (17 s)"
+            RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+            if let sv = self.settingsWindow?.contentView {
+                sv.layoutSubtreeIfNeeded()
+                let r = sv.bitmapImageRepForCachingDisplay(in: sv.bounds)!
+                sv.cacheDisplay(in: sv.bounds, to: r)
+                try? r.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "\(dir)/settings-vpn.png"))
+            }
             NSApp.terminate(nil)
         }
     }
 
     func buildPanel() {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 240, height: 52),
-                        styleMask: [.borderless, .nonactivatingPanel],
+                        styleMask: [.borderless, .nonactivatingPanel, .miniaturizable],  // can minimize to the Dock
                         backing: .buffered, defer: false)
         panel.level = .statusBar
-        panel.collectionBehavior = [.managed, .ignoresCycle]
+        // Shown on the desktop you are on, never by switching to the desktop it was last on.
+        panel.collectionBehavior = [.moveToActiveSpace, .ignoresCycle]
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.backgroundColor = .clear
@@ -465,11 +911,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Solid dark background: readable over any wallpaper or window.
         let bg = DragView()
         bg.wantsLayer = true
-        bg.layer?.backgroundColor = NSColor(white: 0.07, alpha: 0.94).cgColor
         bg.layer?.cornerRadius = 12
         bg.layer?.borderWidth = 1
-        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
-        bg.onDoubleClick = { [weak self] in self?.toggleCompact() }
+        bg.onAppearanceChange = { [weak self] in self?.applyLayerColors() }
         panel.contentView = bg
 
         dot.wantsLayer = true
@@ -479,9 +923,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         flagLabel.font = .systemFont(ofSize: 20)
         title.font = .systemFont(ofSize: 14, weight: .semibold)
-        title.textColor = .white
+        title.textColor = fgColor
         sub.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-        sub.textColor = NSColor.white.withAlphaComponent(0.8)
+        sub.textColor = fgSub
         for l in [flagLabel, title, sub] { l.lineBreakMode = .byTruncatingTail; l.isSelectable = false }
 
         // Long text (a long ISP name) is cut with "…" instead of widening the window past its limit:
@@ -493,23 +937,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         texts.alignment = .leading
         texts.spacing = 1
 
-        shieldButton = iconButton("shield", "Block the internet while the IP is in Iran", self, #selector(toggleBlock))
+        guardButton.target = self
+        guardButton.action = #selector(toggleBlock)
+        guardButton.isBordered = false
+        guardButton.wantsLayer = true
+        guardButton.layer?.cornerRadius = 8
+        guardButton.translatesAutoresizingMaskIntoConstraints = false
+        guardButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
         buttons = NSStackView(views: [
-            shieldButton,
-            iconButton("arrow.down.right.and.arrow.up.left", "Compact (double-click to expand)", self, #selector(toggleCompact)),
-            iconButton("minus", "Minimize to menu bar", self, #selector(toMenuBar)),
+            iconButton("ellipsis.circle.fill", "More: VPN, IP Guard, settings…", self, #selector(showMenuFromWindow(_:)), size: 13),
+            iconButton("minus", "Minimize to the Dock", self, #selector(minimizeToDock)),
             iconButton("xmark", "Quit IP Locator", NSApp, #selector(NSApplication.terminate(_:))),
         ])
         buttons.orientation = .horizontal
         buttons.spacing = 2
 
-        expandButton = iconButton("arrow.up.left.and.arrow.down.right", "Expand", self, #selector(toggleCompact))
+        dkButton.target = self
+        dkButton.action = #selector(dkToggle)
+        dkButton.isBordered = false
+        dkButton.wantsLayer = true
+        dkButton.layer?.cornerRadius = 8
+        dkButton.translatesAutoresizingMaskIntoConstraints = false
+        dkButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        dkSpinner.style = .spinning
+        dkSpinner.controlSize = .small
+        dkSpinner.isDisplayedWhenStopped = false
+        dkSpinner.translatesAutoresizingMaskIntoConstraints = false
+        dkSpinner.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        dkSpinner.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        renderDK()
 
-        let row = NSStackView(views: [dot, flagLabel, texts, buttons, expandButton])
+        let row = NSStackView(views: [dot, flagLabel, texts, guardButton, dkButton, dkSpinner, buttons])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 8
         row.setCustomSpacing(14, after: texts)
+        row.setCustomSpacing(6, after: guardButton)
+        row.setCustomSpacing(6, after: dkButton)
+        row.setCustomSpacing(10, after: dkSpinner)
         row.translatesAutoresizingMaskIntoConstraints = false
         bg.addSubview(row)
         NSLayoutConstraint.activate([
@@ -520,73 +985,523 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             row.topAnchor.constraint(equalTo: bg.topAnchor, constant: 8),
             row.bottomAnchor.constraint(equalTo: bg.bottomAnchor, constant: -8),
         ])
-        bg.menu = makeMenu()
+        bg.menu = statusMenu  // right-click: the same menu as the menu bar icon
+
+        // Details shown at the top of the menu bar menu, kept in step with the window by updateMenuInfo().
+        menuFlag.font = .systemFont(ofSize: 24)
+        menuTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        menuSub.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        menuSub.textColor = .secondaryLabelColor
+        menuRates.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        for l in [menuFlag, menuTitle, menuSub, menuRates] { l.isSelectable = false; l.lineBreakMode = .byTruncatingTail }
+        let menuTexts = NSStackView(views: [menuTitle, menuSub, menuRates])
+        menuTexts.orientation = .vertical
+        menuTexts.alignment = .leading
+        menuTexts.spacing = 2
+        menuInfo = NSStackView(views: [menuFlag, menuTexts])
+        menuInfo.orientation = .horizontal
+        menuInfo.alignment = .centerY
+        menuInfo.spacing = 10
+        menuInfo.edgeInsets = NSEdgeInsets(top: 6, left: 14, bottom: 8, right: 14)
+        statusMenu.delegate = self
+        statusMenu.autoenablesItems = false
 
         panel.setFrameAutosaveName("IPLocatorPanel")
         if !panel.setFrameUsingName("IPLocatorPanel"), let screen = NSScreen.main {
             let v = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: v.maxX - 300, y: v.maxY - 70))
         }
+        applyLayerColors()
     }
 
-    func makeMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.addItem(withTitle: "IP Locator", action: nil, keyEquivalent: "").isEnabled = false
+    /// A light/dark color resolved for the window's current appearance (layers need a fixed color).
+    func cg(_ c: NSColor) -> CGColor {
+        var out = c.cgColor
+        (panel?.effectiveAppearance ?? NSApp.effectiveAppearance).performAsCurrentDrawingAppearance { out = c.cgColor }
+        return out
+    }
+
+    func applyLayerColors() {
+        guard let bg = panel?.contentView else { return }
+        bg.layer?.backgroundColor = cg(bgColor)
+        bg.layer?.borderColor = cg(borderColor)
+        renderDK()
+        renderGuard()
+    }
+
+    func applyTheme() {
+        switch theme {
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: NSApp.appearance = nil  // follow macOS
+        }
+        applyLayerColors()
+    }
+
+    /// The chevron button in the window opens the menu bar icon's menu right below it.
+    @objc func showMenuFromWindow(_ sender: NSButton) {
+        statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    /// The menu bar icon's menu is rebuilt each time it opens, so every item is current.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        menu.removeAllItems()
+        updateMenuInfo()
+        let info = NSMenuItem()
+        info.view = menuInfo
+        menu.addItem(info)
         menu.addItem(.separator())
-        let items: [(String, Selector)] = inMenuBar
-            ? [("Show Window", #selector(fromMenuBar)), ("Refresh", #selector(menuRefresh)), ("Copy IP", #selector(copyIP))]
-            : [(compact ? "Expand" : "Compact", #selector(toggleCompact)), ("Minimize to Menu Bar", #selector(toMenuBar)),
-               ("Refresh", #selector(menuRefresh)), ("Copy IP", #selector(copyIP))]
-        for (t, a) in items { menu.addItem(withTitle: t, action: a, keyEquivalent: "").target = self }
+        // With "always show the icon", the window can be open too: then this item moves it to the menu bar.
+        let show = inMenuBar || panel.isMiniaturized
+            ? menu.addItem(withTitle: "Show Window", action: #selector(showWindow), keyEquivalent: "")
+            : menu.addItem(withTitle: "Move to Menu Bar", action: #selector(toMenuBar), keyEquivalent: "")
+        show.target = self
+        show.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+        for (t, a) in [("Refresh", #selector(menuRefresh)), ("Copy IP", #selector(copyIP)),
+                       ("Settings…", #selector(openSettings))] {
+            menu.addItem(withTitle: t, action: a, keyEquivalent: "").target = self
+        }
+        addActions(to: menu)
+    }
+
+    /// Shows the same details as the window, plus the current download and upload speed.
+    func updateMenuInfo() {
+        guard menuInfo != nil else { return }
+        menuFlag.stringValue = flagLabel.stringValue
+        menuTitle.stringValue = title.stringValue
+        menuSub.stringValue = sub.stringValue
+        menuRates.stringValue = throughput.ready
+            ? "↓ \(speed(throughput.down))    ↑ \(speed(throughput.up))" : "↓ …    ↑ …"
+        let fit = menuInfo.fittingSize
+        menuInfo.setFrameSize(NSSize(width: min(max(fit.width, 280), 460), height: fit.height))
+    }
+
+    /// VPN, blocking and Quit: the same in both menus.
+    func addActions(to menu: NSMenu) {
         menu.addItem(.separator())
-        let block = menu.addItem(withTitle: "Block Internet in Iran", action: #selector(toggleBlock), keyEquivalent: "")
+        let dk = menu.addItem(withTitle: dkMenuTitle, action: #selector(dkToggle), keyEquivalent: "")
+        dk.target = self
+        dk.isEnabled = dkState != .disconnecting
+        menu.addItem(withTitle: "Show VPN Log", action: #selector(dkShowLog), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        let block = menu.addItem(withTitle: "Protect While IP Is in Iran", action: #selector(toggleBlock), keyEquivalent: "")
         block.target = self
         block.state = blockInIran ? .on : .off
-        menu.addItem(withTitle: "VPN Servers to Keep Open…", action: #selector(editAllowed), keyEquivalent: "").target = self
+        for (t, m) in [("Close the Chosen Apps", "apps"), ("Block the Whole Internet", "all")] {
+            let item = menu.addItem(withTitle: t, action: #selector(blockModeMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = m
+            item.state = blockMode == m ? .on : .off
+            item.indentationLevel = 1
+        }
+        let extra = blockMode == "all"
+            ? menu.addItem(withTitle: "VPN Servers to Keep Open…", action: #selector(editAllowed), keyEquivalent: "")
+            : menu.addItem(withTitle: "Choose Apps…", action: #selector(openSettings), keyEquivalent: "")
+        extra.target = self
+        extra.indentationLevel = 1
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit IP Locator", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-        return menu
+        menu.addItem(withTitle: "Quit IP Locator", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
     // MARK: Modes
 
-    func applyMode() {
-        if inMenuBar {
-            panel.orderOut(nil)
+    /// The menu bar icon is there in menu bar mode, with "always show the icon", and while IP Guard is on.
+    func syncStatusItem() {
+        if inMenuBar || alwaysShowIcon || blockInIran {
             if statusItem == nil {
+                // Any click on the icon opens the menu; "Show Window" in it brings the window back.
                 let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-                item.button?.target = self
-                item.button?.action = #selector(statusClicked)
-                item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+                item.menu = statusMenu
                 statusItem = item
             }
+        } else if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+    }
+
+    func applyMode() {
+        syncStatusItem()
+        if inMenuBar {
+            panel.orderOut(nil)
         } else {
-            if let item = statusItem { NSStatusBar.system.removeStatusItem(item); statusItem = nil }
-            texts.isHidden = compact
-            buttons.isHidden = compact
-            expandButton.isHidden = !compact
-            panel.contentView?.menu = makeMenu()
+            renderDK()
             resizePanel()
             panel.orderFrontRegardless()
         }
         render()
     }
 
-    @objc func toggleCompact() { compact.toggle(); applyMode() }
-    @objc func toMenuBar() { inMenuBar = true; applyMode() }
-    @objc func fromMenuBar() { inMenuBar = false; applyMode() }
+    /// Where the menu bar icon is on screen, once it has been laid out.
+    var statusItemFrame: NSRect? {
+        guard let f = statusItem?.button?.window?.frame, f.width > 0 else { return nil }
+        return f
+    }
 
-    @objc func statusClicked() {
-        // Left click brings the window back; right click opens the menu.
-        if NSApp.currentEvent?.type == .rightMouseUp, let item = statusItem {
-            item.menu = makeMenu()
-            item.button?.performClick(nil)
-            item.menu = nil
-        } else {
-            fromMenuBar()
+    /// The window flies up into its menu bar icon and fades out.
+    @objc func toMenuBar() {
+        guard !animating else { return }
+        animating = true
+        let saved = panel.frame
+        inMenuBar = true
+        applyMode()
+        panel.orderFrontRegardless()  // applyMode hid it; keep it on screen for the animation
+        // The new icon is laid out on the next pass; fall back to the top edge of the screen.
+        DispatchQueue.main.async {
+            let top = (self.panel.screen ?? NSScreen.main)?.frame.maxY ?? saved.maxY + 100
+            let target = self.statusItemFrame.map { NSPoint(x: $0.midX, y: $0.midY) }
+                ?? NSPoint(x: saved.midX, y: top)
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.3
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                self.panel.animator().setFrameOrigin(NSPoint(x: target.x - saved.width / 2, y: target.y - saved.height / 2))
+                self.panel.animator().alphaValue = 0
+            }, completionHandler: {
+                self.panel.orderOut(nil)
+                self.panel.setFrame(saved, display: false)  // reopen where it was
+                self.panel.alphaValue = 1
+                self.animating = false
+            })
         }
     }
+
+    /// The reverse: the window comes down out of the menu bar icon to where it was.
+    /// The window fades in where it was, on the current desktop.
+    @objc func fromMenuBar() {
+        panel.alphaValue = 0
+        inMenuBar = false
+        applyMode()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.2
+            panel.animator().alphaValue = 1
+        }
+    }
+
+    // MARK: Settings
+
+    let startModes = ["last", "window", "menuBar"]
+    let themes = ["system", "light", "dark"]
+
+    @objc func openSettings() {
+        if settingsWindow == nil {
+            func label(_ s: String) -> NSTextField {
+                let l = NSTextField(labelWithString: s)
+                l.alignment = .right
+                return l
+            }
+            let start = NSPopUpButton()
+            start.addItems(withTitles: ["As it was when it last quit", "Window", "Menu bar icon only"])
+            start.selectItem(at: startModes.firstIndex(of: startMode) ?? 0)
+            start.target = self
+            start.action = #selector(startModeChanged(_:))
+
+            let icon = NSButton(checkboxWithTitle: "Always show the menu bar icon, also while the window is open",
+                                target: self, action: #selector(alwaysIconChanged(_:)))
+            icon.state = alwaysShowIcon ? .on : .off
+
+            let look = NSSegmentedControl(labels: ["System", "Light", "Dark"], trackingMode: .selectOne,
+                                          target: self, action: #selector(themeChanged(_:)))
+            look.selectedSegment = themes.firstIndex(of: theme) ?? 2
+
+            let mode = NSPopUpButton()
+            modePopup = mode
+            mode.addItems(withTitles: ["Close the apps chosen below", "Block the internet for the whole Mac"])
+            mode.selectItem(at: blockMode == "all" ? 1 : 0)
+            mode.target = self
+            mode.action = #selector(blockModeChanged(_:))
+
+            let list = AppListController(chosen: blockedApps) { [weak self] chosen in self?.blockedApps = chosen }
+            appList = list
+            let search = NSSearchField()
+            search.placeholderString = "Search apps"
+            search.delegate = list
+            let scroll = NSScrollView()
+            scroll.documentView = list.table
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            scroll.widthAnchor.constraint(equalToConstant: 400).isActive = true
+            scroll.heightAnchor.constraint(equalToConstant: 260).isActive = true
+
+            let note = NSTextField(wrappingLabelWithString:
+                "Turn this on with the shield button. When your IP shows Iran, the checked apps are closed at once "
+                + "(unsaved work in them is lost) and closed again if opened. When your IP is outside Iran again, "
+                + "they reopen by themselves.")
+            note.font = .systemFont(ofSize: 11)
+            note.textColor = .secondaryLabelColor
+            note.preferredMaxLayoutWidth = 400
+
+            let sep = NSBox()
+            sep.boxType = .separator
+
+            _ = sep
+            func makeGrid(_ rows: [[NSView]]) -> NSGridView {
+                let g = NSGridView(views: rows)
+                g.column(at: 0).xPlacement = .trailing
+                g.rowAlignment = .firstBaseline
+                g.rowSpacing = 16
+                g.columnSpacing = 10
+                return g
+            }
+            let general = makeGrid([
+                [label("Open at launch:"), start],
+                [label("Menu bar:"), icon],
+                [label("Appearance:"), look],
+            ])
+            let guardGrid = makeGrid([
+                [label("While IP is in Iran:"), mode],
+                [NSGridCell.emptyContentView, search],
+                [NSGridCell.emptyContentView, scroll],
+                [NSGridCell.emptyContentView, note],
+            ])
+            guardGrid.row(at: 1).bottomPadding = -8  // search sits close above the list
+            guardGrid.row(at: 2).rowAlignment = .none
+            guardGrid.row(at: 2).yPlacement = .top
+
+            let tabs = NSTabView()
+            tabs.delegate = self
+            for (title, grid) in [("General", general), ("IP Guard", guardGrid), ("VPN", makeVPNGrid(label))] {
+                let pane = NSView()
+                grid.translatesAutoresizingMaskIntoConstraints = false
+                pane.addSubview(grid)
+                NSLayoutConstraint.activate([
+                    grid.leadingAnchor.constraint(equalTo: pane.leadingAnchor, constant: 20),
+                    grid.trailingAnchor.constraint(lessThanOrEqualTo: pane.trailingAnchor, constant: -20),
+                    grid.topAnchor.constraint(equalTo: pane.topAnchor, constant: 18),
+                    grid.bottomAnchor.constraint(lessThanOrEqualTo: pane.bottomAnchor, constant: -18),
+                ])
+                let item = NSTabViewItem(identifier: title)
+                item.label = title
+                item.view = pane
+                tabs.addTabViewItem(item)
+            }
+            settingsTabs = tabs
+            tabs.translatesAutoresizingMaskIntoConstraints = false
+            let content = NSView()
+            content.addSubview(tabs)
+            NSLayoutConstraint.activate([
+                tabs.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+                tabs.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+                tabs.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+                tabs.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+                tabs.widthAnchor.constraint(greaterThanOrEqualToConstant: 560),
+                tabs.heightAnchor.constraint(greaterThanOrEqualToConstant: 470),
+            ])
+            let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.title = "IP Locator Settings"
+            w.contentView = content
+            w.isReleasedWhenClosed = false
+            w.level = .statusBar  // not hidden behind the floating window
+            w.collectionBehavior = [.moveToActiveSpace]
+            w.center()
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: Settings → VPN
+
+    @objc func openVPNSettings() {
+        openSettings()
+        settingsTabs?.selectTabViewItem(withIdentifier: "VPN")
+    }
+
+    func makeVPNGrid(_ label: (String) -> NSTextField) -> NSGridView {
+        for f in [vpnNameField, vpnServerField, vpnUserField, vpnPasswordField, vpnSecretField] as [NSTextField] {
+            f.translatesAutoresizingMaskIntoConstraints = false
+            f.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        }
+        vpnNameField.placeholderString = "VPN"
+        vpnServerField.placeholderString = "vpn.example.com or vpn.example.com:443"
+        vpnUserField.placeholderString = "name@company.com"
+        vpnTwoFactorBox.target = self
+        vpnTwoFactorBox.action = #selector(vpnTwoFactorChanged)
+        let scan = NSButton(title: "Scan with Camera…", target: self, action: #selector(vpnScanCamera))
+        let image = NSButton(title: "From Image…", target: self, action: #selector(vpnScanImage))
+        let secretButtons = NSStackView(views: [scan, image])
+        vpnCodeLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        let note = NSTextField(wrappingLabelWithString:
+            "Google Authenticator: ⋮ → Transfer accounts → Export accounts, then scan its QR code with the camera. "
+            + "Compare the code shown here with your phone before saving. Everything is kept in your Mac's Keychain.")
+        note.font = .systemFont(ofSize: 11)
+        note.textColor = .secondaryLabelColor
+        note.preferredMaxLayoutWidth = 390
+        vpnStatus.font = .systemFont(ofSize: 12, weight: .medium)
+        vpnStatus.preferredMaxLayoutWidth = 390
+        let save = NSButton(title: "Save", target: self, action: #selector(vpnSave))
+        save.keyEquivalent = "\r"
+        let g = NSGridView(views: [
+            [label("Name:"), vpnNameField],
+            [label("Server:"), vpnServerField],
+            [label("Username:"), vpnUserField],
+            [label("Password:"), vpnPasswordField],
+            [label("2FA:"), vpnTwoFactorBox],
+            [label("2FA secret:"), vpnSecretField],
+            [NSGridCell.emptyContentView, secretButtons],
+            [label("Code now:"), vpnCodeLabel],
+            [NSGridCell.emptyContentView, note],
+            [NSGridCell.emptyContentView, save],
+            [NSGridCell.emptyContentView, vpnStatus],
+        ])
+        g.column(at: 0).xPlacement = .trailing
+        g.rowAlignment = .firstBaseline
+        g.rowSpacing = 12
+        g.columnSpacing = 10
+        g.row(at: 6).topPadding = -6
+        return g
+    }
+
+    func tabView(_ tabView: NSTabView, didSelect item: NSTabViewItem?) {
+        if (item?.identifier as? String) == "VPN" { vpnLoad() }
+    }
+
+    /// Fills the VPN tab. Saved password and secret are never shown, only that they are there.
+    func vpnLoad() {
+        vpnNameField.stringValue = defaults.string(forKey: "vpnName") ?? ""
+        vpnServerField.stringValue = vpnServer
+        vpnUserField.stringValue = DKKeychain.get(DKKeychain.username) ?? ""
+        vpnPasswordField.stringValue = ""
+        vpnPasswordField.placeholderString = DKKeychain.get(DKKeychain.password) == nil ? "Password" : "Saved (leave empty to keep)"
+        vpnTwoFactorBox.state = vpnTwoFactor ? .on : .off
+        vpnSecretField.stringValue = ""
+        vpnPendingSecret = nil
+        vpnSecretField.placeholderString = DKKeychain.get(DKKeychain.totp) == nil ? "Scan the QR code, or paste the secret" : "Saved (leave empty to keep)"
+        vpnStatus.stringValue = ""
+        vpnTwoFactorChanged()
+        vpnCodeTimer?.invalidate()
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.vpnShowCode() }
+        RunLoop.main.add(t, forMode: .common)
+        vpnCodeTimer = t
+        vpnShowCode()
+    }
+
+    @objc func vpnTwoFactorChanged() {
+        let on = vpnTwoFactorBox.state == .on
+        vpnSecretField.isEnabled = on
+        vpnCodeLabel.textColor = on ? .labelColor : .tertiaryLabelColor
+        vpnShowCode()
+    }
+
+    /// The secret being set up: a new one (scanned, from an image, or typed) or else the saved one.
+    func vpnCurrentSecret() -> OTPAccount? {
+        if let p = vpnPendingSecret { return p }
+        let typed = vpnSecretField.stringValue
+        if !typed.isEmpty { return parseOTPText(typed).first }
+        return DKKeychain.get(DKKeychain.totp).flatMap(base32Decode).map {
+            OTPAccount(name: "", issuer: "", secret: $0, algorithm: .sha1, digits: 6)
+        }
+    }
+
+    func vpnShowCode() {
+        guard settingsWindow?.isVisible == true else { vpnCodeTimer?.invalidate(); return }
+        guard vpnTwoFactorBox.state == .on, let a = vpnCurrentSecret() else { vpnCodeLabel.stringValue = "—"; return }
+        let left = 30 - Int(Date().timeIntervalSince1970) % 30
+        vpnCodeLabel.stringValue = "\(formatCode(totp(secret: a.secret, digits: a.digits, algorithm: a.algorithm)))   (\(left) s)"
+    }
+
+    /// Takes the text of a QR code: one account, or a pick when an export holds several.
+    func vpnTakeQR(_ texts: [String]) {
+        let accounts = texts.flatMap(parseOTPText)
+        guard !accounts.isEmpty else { vpnSay("No QR code with a 2FA secret was found.", error: true); return }
+        var chosen = accounts[0]
+        if accounts.count > 1 {
+            let a = NSAlert()
+            a.messageText = "Which account is the VPN's?"
+            a.informativeText = "The QR code holds \(accounts.count) accounts."
+            let pop = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26))
+            pop.addItems(withTitles: accounts.map(accountLabel))
+            pop.selectItem(at: defaultAccountIndex(accounts, serverHost: serverHost(vpnServerField.stringValue),
+                                                   username: vpnUserField.stringValue))
+            a.accessoryView = pop
+            a.addButton(withTitle: "Use This Account")
+            a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+            chosen = accounts[max(0, pop.indexOfSelectedItem)]
+        }
+        vpnPendingSecret = chosen
+        vpnSecretField.stringValue = ""
+        vpnSecretField.placeholderString = "From QR: \(accountLabel(chosen))"
+        vpnTwoFactorBox.state = .on
+        vpnTwoFactorChanged()
+        vpnSay("Secret read. Compare the code with your phone, then Save.", error: false)
+    }
+
+    @objc func vpnScanCamera() {
+        let scanner = QRCameraScanner()
+        cameraScanner = scanner
+        scanner.start(onFound: { [weak self] text in self?.vpnTakeQR([text]) },
+                      onError: { [weak self] msg in self?.vpnSay(msg, error: true) })
+    }
+
+    @objc func vpnScanImage() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.message = "Choose a screenshot or photo of the QR code"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        vpnTakeQR(readQRTexts(imageAt: url))
+    }
+
+    func vpnSay(_ text: String, error: Bool) {
+        vpnStatus.stringValue = text
+        vpnStatus.textColor = error ? .systemRed : .systemGreen
+    }
+
+    @objc func vpnSave() {
+        let server = vpnServerField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = vpnUserField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard serverHost(server) != nil else { vpnSay("Enter the server, like vpn.example.com:443.", error: true); return }
+        guard !user.isEmpty else { vpnSay("Enter the username.", error: true); return }
+        let password = vpnPasswordField.stringValue
+        guard !password.isEmpty || DKKeychain.get(DKKeychain.password) != nil else { vpnSay("Enter the password.", error: true); return }
+        let twoFactor = vpnTwoFactorBox.state == .on
+        var newSecret: OTPAccount?
+        if twoFactor {
+            newSecret = vpnPendingSecret ?? (vpnSecretField.stringValue.isEmpty ? nil : parseOTPText(vpnSecretField.stringValue).first)
+            if !vpnSecretField.stringValue.isEmpty, newSecret == nil { vpnSay("That is not a 2FA secret.", error: true); return }
+            guard newSecret != nil || DKKeychain.get(DKKeychain.totp) != nil else {
+                vpnSay("Scan the 2FA QR code, or paste the secret.", error: true); return
+            }
+            if let a = newSecret, a.algorithm != .sha1 || a.digits != 6 {
+                vpnSay("This account uses \(a.digits)-digit codes with \(a.algorithm); only the usual 6-digit codes work.", error: true); return
+            }
+        }
+        guard DKKeychain.set(DKKeychain.username, user),
+              password.isEmpty || DKKeychain.set(DKKeychain.password, password),
+              newSecret.map({ DKKeychain.set(DKKeychain.totp, base32Encode($0.secret)) }) ?? true else {
+            vpnSay("Could not save to the Keychain.", error: true); return
+        }
+        vpnServer = server
+        vpnName = vpnNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        vpnTwoFactor = twoFactor
+        vpnLoad()
+        vpnSay("Saved. Click \(vpnName) to connect.", error: false)
+        renderDK()
+        render()
+    }
+
+    @objc func blockModeChanged(_ p: NSPopUpButton) { setBlockMode(p.indexOfSelectedItem == 1 ? "all" : "apps") }
+    @objc func blockModeMenu(_ item: NSMenuItem) { setBlockMode(item.representedObject as? String ?? "apps") }
+
+    func setBlockMode(_ wanted: String) {
+        var new = wanted
+        // Blocking the whole Mac needs the firewall helper: install it now if the shield is on.
+        if new == "all", blockInIran, !helperUpToDate() {
+            if let err = installHelper() {
+                if !err.isEmpty { alert("Could not switch to blocking the internet", err) }
+                new = "apps"
+            }
+        }
+        blockMode = new
+        modePopup?.selectItem(at: new == "all" ? 1 : 0)  // keep Settings in step with the menu
+        render()
+        refresh(force: true)
+    }
+
+    @objc func startModeChanged(_ s: NSPopUpButton) { startMode = startModes[max(0, s.indexOfSelectedItem)] }
+    @objc func alwaysIconChanged(_ b: NSButton) { alwaysShowIcon = b.state == .on; applyMode() }
+    @objc func themeChanged(_ c: NSSegmentedControl) { theme = themes[max(0, c.selectedSegment)]; applyTheme() }
 
     @objc func menuRefresh() { refresh(force: true) }
     @objc func copyIP() {
@@ -595,20 +1510,279 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSPasteboard.general.setString(ip, forType: .string)
     }
 
-    // MARK: Block in Iran
+    // MARK: VPN
 
-    @objc func toggleBlock() {
-        if blockInIran {
-            blockInIran = false
-            Task { @MainActor in
-                if blocked { await setBlocked(false) }
-                render()
-                refresh(force: true)
-            }
+    var dkMenuTitle: String {
+        switch dkState {
+        case .off, .failed: return "Connect \(vpnName)"
+        case .connecting: return "Cancel \(vpnName)"
+        case .connected: return "Disconnect \(vpnName)"
+        case .disconnecting: return "Disconnecting \(vpnName)…"
+        }
+    }
+
+    /// The server and credentials Settings → VPN holds, or nil when something is missing.
+    func vpnSetup() -> (server: String, user: String, password: String, secret: String?)? {
+        guard serverHost(vpnServer) != nil,
+              let user = DKKeychain.get(DKKeychain.username), !user.isEmpty,
+              let password = DKKeychain.get(DKKeychain.password), !password.isEmpty else { return nil }
+        guard vpnTwoFactor else { return (vpnServer, user, password, nil) }
+        guard let secret = DKKeychain.get(DKKeychain.totp), base32Decode(secret) != nil else { return nil }
+        return (vpnServer, user, password, secret)
+    }
+
+    @objc func dkToggle() {
+        if dkState == .off || dkState == .failed, !vpnSupported() {
+            alert("The VPN needs a newer Mac", "It runs on Macs with Apple Silicon and macOS 15 or later.")
             return
         }
+        if dkState == .off || dkState == .failed {
+            // Not set up yet: Settings → VPN instead of an error.
+            guard vpnSetup() != nil, let host = serverHost(vpnServer) else { openVPNSettings(); return }
+            if !dkHelperCurrent {
+                NSApp.activate(ignoringOtherApps: true)
+                if let err = installDKHelper(host: host) {
+                    if !err.isEmpty { dkError = err; setDK(.failed); renderDK() }
+                    return
+                }
+                guard dkHelperCurrent else { dkError = "The VPN helper did not install."; setDK(.failed); renderDK(); return }
+            }
+        }
+        switch dkState {
+        case .off, .failed:
+            touchID("connect to \(vpnName)") { ok, why in ok ? self.dkConnect() : self.dkAuthFailed(why) }
+        case .connected:
+            touchID("disconnect \(vpnName)") { ok, why in ok ? self.dkDisconnect() : self.dkAuthFailed(why) }
+        case .connecting: dkDisconnect()
+        case .disconnecting: break
+        }
+    }
+
+    func dkAuthFailed(_ why: String) {
+        dkLogLine("Touch ID: \(why)")
+        // Cancelling is not an error; anything else is shown on the button.
+        if why.localizedCaseInsensitiveContains("cancel") { return }
+        dkError = why
+        setDK(.failed)
+        renderDK()
+    }
+
+    func dkLogLine(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        guard let data = "[\(stamp)] \(line)\n".data(using: .utf8) else { return }
+        if !FileManager.default.fileExists(atPath: dkLog) { FileManager.default.createFile(atPath: dkLog, contents: nil) }
+        if let h = FileHandle(forWritingAtPath: dkLog) { h.seekToEndOfFile(); h.write(data); h.closeFile() }
+    }
+
+    @objc func dkShowLog() {
+        if !FileManager.default.fileExists(atPath: dkLog) { FileManager.default.createFile(atPath: dkLog, contents: nil) }
+        NSWorkspace.shared.open(URL(fileURLWithPath: dkLog))
+    }
+
+    /// Two steps: the bundled openconnect signs in as the user (ADFS through vpn-sso, or username, password
+    /// and 2FA code itself), then the root helper connects the root-owned copy with the session cookie.
+    func dkConnect() {
+        guard let setup = vpnSetup() else { openVPNSettings(); return }
+        FileManager.default.createFile(atPath: dkLog, contents: nil)
+        let fd = open(dkLog, O_WRONLY | O_APPEND)  // openconnect (as root) appends to the same log
+        let log = fd >= 0 ? FileHandle(fileDescriptor: fd, closeOnDealloc: true) : FileHandle.nullDevice
+        // The 2FA secret goes to openconnect in a file only this user can read, gone when it exits.
+        var tokenFile: String?
+        if let secret = setup.secret {
+            let path = NSTemporaryDirectory() + "vpn-totp-\(UUID().uuidString)"
+            FileManager.default.createFile(atPath: path, contents: Data("base32:\(secret)".utf8),
+                                           attributes: [.posixPermissions: 0o600])
+            tokenFile = path
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: DKPaths.signInOpenconnect)
+        p.arguments = authenticateArguments(ssoBrowser: DKPaths.bundled.appendingPathComponent("vpn-sso"),
+                                            server: setup.server, user: setup.user, tokenFile: tokenFile)
+        let input = Pipe(), output = Pipe()
+        p.standardInput = input
+        p.standardOutput = output
+        p.standardError = log
+        p.terminationHandler = { [weak self] proc in
+            if let tokenFile { try? FileManager.default.removeItem(atPath: tokenFile) }
+            let out = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            DispatchQueue.main.async { self?.dkAuthenticated(proc, out) }
+        }
+        do { try p.run() } catch {
+            if let tokenFile { try? FileManager.default.removeItem(atPath: tokenFile) }
+            dkError = "Cannot run openconnect: \(error.localizedDescription)"
+            setDK(.failed)
+            return
+        }
+        input.fileHandleForWriting.write(Data((setup.password + "\n").utf8))
+        try? input.fileHandleForWriting.close()
+        dkLogLine("signing in to \(setup.server) as \(setup.user)")
+        dkProcess = p
+        setDK(.connecting)
+    }
+
+    /// Signed in (or not): hand the cookie to the root helper, which starts openconnect and returns once it
+    /// has connected and detached.
+    func dkAuthenticated(_ p: Process, _ out: String) {
+        guard p === dkProcess else { return }
+        dkProcess = nil
+        if dkState == .disconnecting { setDK(.off); return }
+        guard p.terminationStatus == 0, let auth = parseAuthenticateOutput(out) else {
+            dkFailedFromLog("sign-in failed (openconnect exit \(p.terminationStatus))")
+            return
+        }
+        let c = Process()
+        c.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        c.arguments = ["-n", DKPaths.helper, "connect", auth.fingerprint, auth.connectURL] + (auth.resolve.map { [$0] } ?? [])
+        let input = Pipe()
+        let fd = open(dkLog, O_WRONLY | O_APPEND)
+        let log = fd >= 0 ? FileHandle(fileDescriptor: fd, closeOnDealloc: true) : FileHandle.nullDevice
+        c.standardInput = input
+        c.standardOutput = log
+        c.standardError = log
+        c.terminationHandler = { [weak self] proc in DispatchQueue.main.async { self?.dkExited(proc) } }
+        do { try c.run() } catch {
+            dkError = "Cannot run the VPN helper: \(error.localizedDescription)"
+            setDK(.failed)
+            return
+        }
+        input.fileHandleForWriting.write(Data((auth.cookie + "\n").utf8))
+        try? input.fileHandleForWriting.close()
+        dkProcess = c
+    }
+
+    func dkExited(_ p: Process) {
+        guard p === dkProcess else { return }
+        dkProcess = nil
+        if dkState == .disconnecting { setDK(.off); return }
+        if p.terminationStatus == 0 {
+            // The helper returns once openconnect has detached and runs on its own.
+            let rootOC = processRunning("openconnect", user: "root")
+            setDK(rootOC ? (vpnInterfaceUp() ? .connected : .connecting) : .off)
+            return
+        }
+        dkFailedFromLog("the VPN helper exited with code \(p.terminationStatus)")
+    }
+
+    /// The most useful error from the log, shown on the button.
+    func dkFailedFromLog(_ fallback: String) {
+        let text = (try? String(contentsOfFile: dkLog, encoding: .utf8)) ?? ""
+        dkError = signInFailureMessage(log: text, fallback: fallback)
+        setDK(.failed)
+    }
+
+    func dkDisconnect() {
+        let child = dkProcess.flatMap { $0.isRunning ? $0.processIdentifier : nil }
+        setDK(.disconnecting)
+        DispatchQueue.global().async {
+            if let pid = child {
+                // Still logging in: nothing runs as root yet, stop the sign-in and its helpers.
+                for t in descendants(of: pid).reversed() { kill(t.pid, SIGTERM) }
+                kill(pid, SIGTERM)
+                return
+            }
+            // openconnect runs as root: the helper stops it (Touch ID was already asked).
+            let rc = run("/bin/sh", ["-c", "/usr/bin/sudo -n \"$0\" disconnect >>\"$1\" 2>&1", DKPaths.helper, self.dkLog])
+            let still = processRunning("openconnect", user: "root")
+            DispatchQueue.main.async {
+                self.dkLogLine("disconnect: helper exit \(rc)\(still ? ", openconnect still running" : "")")
+                if still {
+                    self.dkError = "Could not disconnect (helper exit \(rc)). See the log."
+                    self.dkState = .connected
+                    self.setDK(.failed)
+                    self.renderDK()
+                }
+            }
+        }
+    }
+
+    func dkPoll() {
+        let rootOC = processRunning("openconnect", user: "root")
+        let child = dkProcess?.isRunning == true
+        let up: DKState = rootOC ? (vpnInterfaceUp() ? .connected : .connecting) : (child ? .connecting : .off)
+        switch dkState {
+        case .disconnecting: if !rootOC && !child { setDK(.off) }
+        case .failed: if rootOC { setDK(up) }
+        default: setDK(up)
+        }
+    }
+
+    func setDK(_ s: DKState) {
+        if s != dkState, s != .failed { dkError = "" }
+        let changed = s != dkState
+        dkState = s
+        if changed { renderDK() }
+    }
+
+    /// Grey when off, green when on and watching, yellow while the internet is paused for a network
+    /// change, red while it is blocking (the internet, or the chosen apps).
+    /// Grey off, green on and watching, yellow paused for a network change, red blocking.
+    var guardColor: NSColor {
+        holding ? .systemYellow : blocked || appsBlocked ? .systemRed : blockInIran ? .systemGreen : .systemGray
+    }
+
+    func renderGuard() {
+        let what = blockMode == "all" ? "the internet is blocked" : "the chosen apps are closed"
+        let c = guardColor
+        let tip = holding ? "Network changed: the internet is paused until the new IP is known."
+            : blocked || appsBlocked ? "Your IP is in Iran: \(what). Click to turn off (Touch ID)."
+            : blockInIran ? "On: \(what) whenever your IP is in Iran. Click to turn off (Touch ID)."
+            : "Off: click so that \(what) whenever your IP is in Iran (Touch ID). Choose in Settings."
+        let t = NSMutableAttributedString(string: "  ")
+        if let img = NSImage(systemSymbolName: blockInIran ? "shield.fill" : "shield", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .bold)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [c]))) {
+            let a = NSTextAttachment()
+            a.image = img
+            a.bounds = NSRect(x: 0, y: -1.5, width: img.size.width, height: img.size.height)
+            t.append(NSAttributedString(attachment: a))
+        }
+        t.append(NSAttributedString(string: " IP Guard  ", attributes: [
+            .foregroundColor: fgColor, .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+        ]))
+        guardButton.attributedTitle = t
+        guardButton.toolTip = tip
+        let on = blocked || appsBlocked || holding
+        guardButton.layer?.backgroundColor = cg(on ? c.withAlphaComponent(0.28)
+                                                : blockInIran ? NSColor.systemGreen.withAlphaComponent(0.25) : chipColor)
+    }
+
+    func renderDK() {
+        let (c, label, tip): (NSColor, String, String) = {
+            switch dkState {
+            case .off: return (.systemGray, vpnName, vpnSetup() == nil ? "Set up the VPN in Settings" : "Connect to \(vpnName)")
+            case .connecting: return (.systemYellow, vpnName, "Connecting… click to cancel")
+            case .connected: return (.systemGreen, vpnName, "Connected. Click to disconnect")
+            case .disconnecting: return (.systemYellow, vpnName, "Disconnecting…")
+            case .failed: return (.systemRed, vpnName, "Failed: \(dkError)\nClick to retry. Right-click → Show VPN Log")
+            }
+        }()
+        let t = NSMutableAttributedString(string: "  ●", attributes: [.foregroundColor: c, .font: NSFont.systemFont(ofSize: 9)])
+        t.append(NSAttributedString(string: " \(label)  ", attributes: [
+            .foregroundColor: fgColor, .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+        ]))
+        dkButton.attributedTitle = t
+        // Spinner only while connecting or disconnecting, and only when the button is visible.
+        let busy = (dkState == .connecting || dkState == .disconnecting) && !dkButton.isHidden
+        dkSpinner.isHidden = !busy
+        if busy { dkSpinner.startAnimation(nil) } else { dkSpinner.stopAnimation(nil) }
+        dkButton.toolTip = tip
+        dkButton.layer?.backgroundColor = cg(dkState == .connected ? NSColor.systemGreen.withAlphaComponent(0.25) : chipColor)
+        if panel != nil, !inMenuBar { resizePanel() }
+    }
+
+    // MARK: Block in Iran
+
+    /// Turning it on or off asks for Touch ID (or the Mac password) first.
+    @objc func toggleBlock() {
+        let turningOn = !blockInIran
+        touchID(turningOn ? "turn on protection while your IP is in Iran" : "turn off protection while your IP is in Iran") { ok, _ in
+            guard ok else { return }  // cancelled or failed: nothing changes
+            turningOn ? self.blockOn() : self.blockOff()
+        }
+    }
+
+    func blockOn() {
         if !helperUpToDate() {
-            NSApp.activate(ignoringOtherApps: true)
             if let err = installHelper() {
                 if !err.isEmpty { alert("Could not turn on blocking", err) }
                 return
@@ -619,12 +1793,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refresh(force: true)
     }
 
+    func blockOff() {
+        blockInIran = false
+        Task { @MainActor in
+            if blocked { await setBlocked(false) }
+            holding = false
+            if appsBlocked { setAppsBlocked(false) }
+            render()
+            refresh(force: true)
+        }
+    }
+
     @objc func editAllowed() {
         let a = NSAlert()
         a.messageText = "VPN servers to keep open"
         a.informativeText = """
         While the internet is blocked, only these addresses stay reachable, so your VPN can reconnect. \
-        Use IP addresses or host names, separated by spaces or commas.
+        Use IP addresses or host names, separated by spaces or commas. The VPN from Settings is always kept open.
         """
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         field.stringValue = allowedAddresses
@@ -654,7 +1839,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if on && !blockInIran { return false }
         // One at a time, in order: a slow "block" must never land after a later "unblock".
         let previous = helperChain
-        let allow = [lookupHosts, allowedAddresses, learnedServers.joined(separator: " ")].joined(separator: " ")
+        let vpnHosts = vpnHostsToKeepOpen(server: vpnServer, signInHost: defaults.string(forKey: "vpnSignInHost"))
+        let allow = [vpnHosts, lookupHosts, allowedAddresses, learnedServers.joined(separator: " ")].joined(separator: " ")
         let job = Task.detached { () -> (Bool, [String], [String]) in
             _ = await previous?.value
             guard on else { return (runHelper(["unblock"]).ok, [], []) }
@@ -669,6 +1855,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ok { blocked = on; needsReapply = false; lastApplied = Date() }
         render()
         return ok
+    }
+
+    /// Something about the connection changed: pause the internet at once (if the shield is on),
+    /// and decide again as soon as the new IP is known.
+    func networkChanged() {
+        glog("network changed: \(networkSignature())")
+        lastSignature = networkSignature()
+        netGen += 1
+        needsReapply = true  // new interfaces must be covered by the block
+        guard blockInIran else { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refresh(force: true) }; return }
+        if !blocked { holding = true }
+        Task { @MainActor in
+            await setBlocked(true)
+            if holding { showHolding() }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)  // let the new connection settle
+            refresh(force: true)
+        }
     }
 
     func learnServers() {
@@ -691,6 +1894,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func retrySoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh(force: true) }
+    }
+
+    func showHolding() {
+        show(.systemYellow, flag: "⏸", title: "Internet paused · network changed",
+             sub: "Checking the new IP before letting anything out")
+    }
+
+    /// Closes the chosen apps now and keeps closing them, or stops and reopens the apps it closed.
+    func setAppsBlocked(_ on: Bool) {
+        appsBlocked = on
+        if on {
+            quitBlockedApps()
+        } else {
+            let urls = closedApps
+            closedApps = []
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = false
+            for u in urls { NSWorkspace.shared.openApplication(at: u, configuration: cfg) }
+            if !urls.isEmpty { notify("Your IP is outside Iran again: reopened the apps that were closed.") }
+        }
+        render()
+    }
+
+    /// Force-quits every chosen app that is running. Not a normal quit: a "Save changes?" dialog
+    /// would keep the app running, and online.
+    func quitBlockedApps() {
+        let ids = blockedApps
+        var names: [String] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard let id = app.bundleIdentifier, ids.contains(id), !app.isTerminated else { continue }
+            if app.forceTerminate() {
+                names.append(app.localizedName ?? id)
+                if let u = app.bundleURL, !closedApps.contains(u) { closedApps.append(u) }
+            }
+        }
+        if !names.isEmpty { notify("Your IP is in Iran: closed \(names.joined(separator: ", ")).") }
+    }
+
     func showBlocked() {
         show(.systemRed, flag: "⛔", title: "Internet blocked · Iran IP",
              sub: "Turn on your VPN" + (lastIP.map { " · \($0)" } ?? ""))
@@ -701,13 +1944,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func refresh(force: Bool = false) {
         if checking || ProcessInfo.processInfo.environment["IPL_SNAPSHOT"] != nil { return }
         checking = true
+        let gen = netGen
         Task { @MainActor in
             defer { checking = false }
-            if blocked && !blockInIran { await setBlocked(false) }
+            // Turned off, or switched to closing apps: lift a block that no longer applies.
+            if blocked && (!blockInIran || (blockMode == "apps" && !holding)) {
+                if await setBlocked(false) { holding = false }
+            }
+            if appsBlocked && (!blockInIran || blockMode != "apps") { setAppsBlocked(false) }
+            let closedNote = " · chosen apps closed"
             let tunnel = vpnInterfaceUp() ? "VPN" : (systemProxyOn() ? "Proxy" : "Direct")
             var foundIP: String?
             if blocked, let own = await fetchOwnIPOpen() {
-                foundIP = own.ip  // the lookups the block leaves open
+                foundIP = own.ip
                 if let g = own.geo { cacheGeo(g) }
             } else if !blocked {
                 foundIP = await fetchPublicIP()
@@ -728,27 +1977,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var answer = foundIP == nil ? nil : geo
             // The lookup services are filtered in Iran, so on an Iranian network without a VPN nothing answers.
             // Then look for Iran's DNS filter: filtered sites resolve to its own 10.10.34.x addresses.
-            if answer == nil, blockInIran, await Task.detached(operation: { iranianDNSFilter() }).value {
+            if answer == nil, await Task.detached(operation: { iranianDNSFilter() }).value {
                 glog("lookups failed, Iran's DNS filter seen: the network is in Iran")
                 answer = Geo(ip: foundIP ?? "IP unknown", countryCode: "IR", country: "Iran", city: "", isp: "filtered network")
             }
             guard let g = answer else {
                 // While blocked, a failed check is expected: stay blocked until a check shows another country.
                 if blocked {
-                    glog("check failed while blocked")
+                    glog("check failed while blocked (holding=\(holding))")
                     if needsReapply || Date().timeIntervalSince(lastApplied) > 10 { await setBlocked(true) }
-                    showBlocked()
+                    if holding { showHolding(); retrySoon() } else { showBlocked() }
                     return
                 }
+                if appsBlocked { quitBlockedApps() }  // no answer is not proof of leaving Iran
                 if let ip = foundIP {
-                    show(.systemYellow, flag: "🌐", title: "Location unknown", sub: "\(ip) · \(tunnel)")
+                    show(.systemYellow, flag: "🌐", title: "Location unknown", sub: "\(ip) · \(tunnel)" + (appsBlocked ? closedNote : ""))
                 } else {
-                    show(.systemRed, flag: "🌐", title: "No internet", sub: tunnel)
+                    show(.systemRed, flag: "🌐", title: "No internet", sub: tunnel + (appsBlocked ? closedNote : ""))
                 }
                 return
             }
-            if blockInIran { glog("check: \(g.ip) \(g.countryCode) blocked=\(blocked)") }
-            if blockInIran && g.countryCode.uppercased() == "IR" {
+            glog("check: \(g.ip) \(g.countryCode) blocked=\(blocked) holding=\(holding) gen=\(gen)/\(netGen)")
+            // The network changed again while checking: this answer may be about the old one.
+            if gen != netGen { retrySoon(); return }
+            let place = g.city.isEmpty ? g.country : "\(g.country) · \(g.city)"
+            let isp = g.isp.isEmpty ? "" : " · \(g.isp)"
+            if blockInIran && blockMode == "apps" && g.countryCode.uppercased() == "IR" {
+                // Close the apps first, then let the rest of the Mac back online.
+                if appsBlocked { quitBlockedApps() } else { setAppsBlocked(true) }
+                if blocked, await setBlocked(false) { holding = false }
+                show(.systemRed, flag: flag(g.countryCode), title: place, sub: "\(g.ip)\(isp) · \(tunnel)\(closedNote)")
+                return
+            }
+            if blockInIran && blockMode == "all" && g.countryCode.uppercased() == "IR" {
+                holding = false  // confirmed: stays blocked until the IP is outside Iran
                 if !blocked || needsReapply {
                     guard await setBlocked(true) else {
                         show(.systemRed, flag: flag(g.countryCode), title: "Could not block the internet",
@@ -759,9 +2021,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 showBlocked()
                 return
             }
-            if blocked { await setBlocked(false) }
-            let place = g.city.isEmpty ? g.country : "\(g.country) · \(g.city)"
-            let isp = g.isp.isEmpty ? "" : " · \(g.isp)"
+            if blocked, await setBlocked(false) { holding = false }
+            if appsBlocked { setAppsBlocked(false) }
             // Orange when traffic exits in your home country (not tunneled out), green otherwise.
             let c: NSColor = g.countryCode.uppercased() == homeCountry ? .systemOrange : .systemGreen
             show(c, flag: flag(g.countryCode), title: place, sub: "\(g.ip)\(isp) · \(tunnel)")
@@ -778,35 +2039,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func render() {
         dot.layer?.backgroundColor = color.cgColor
-        if let b = shieldButton {
-            b.image = NSImage(systemSymbolName: blockInIran ? "shield.fill" : "shield", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .bold))
-            b.contentTintColor = blocked ? .systemRed
-                : blockInIran ? .systemGreen : NSColor.white.withAlphaComponent(0.55)
-            b.toolTip = blocked ? "Internet blocked: your IP is in Iran. Click to stop blocking."
-                : blockInIran ? "On: the internet is blocked whenever your IP is in Iran. Click to turn off."
-                : "Off: click to block the internet whenever your IP is in Iran."
-        }
-        if !inMenuBar { panel.contentView?.menu = makeMenu() }
-        panel.contentView?.toolTip = compact ? "\(title.stringValue)\n\(sub.stringValue)" : nil
+        renderGuard()
+        updateMenuInfo()
+        if panel != nil { syncStatusItem() }
         if let button = statusItem?.button {
-            let str = NSMutableAttributedString(string: "●", attributes: [
-                .foregroundColor: color, .font: NSFont.systemFont(ofSize: 11),
-                .baselineOffset: 1,
-            ])
+            let str = NSMutableAttributedString()
+            // While IP Guard is on, its shield takes the dot's place, in its color:
+            // green watching, yellow paused, red blocking.
+            if blockInIran, let img = NSImage(systemSymbolName: "shield.fill", accessibilityDescription: "IP Guard")?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+                    .applying(NSImage.SymbolConfiguration(paletteColors: [guardColor]))) {
+                let a = NSTextAttachment()
+                a.image = img
+                a.bounds = NSRect(x: 0, y: -1.5, width: img.size.width, height: img.size.height)
+                str.append(NSAttributedString(attachment: a))
+            } else {
+                str.append(NSAttributedString(string: "●", attributes: [
+                    .foregroundColor: color, .font: NSFont.systemFont(ofSize: 11), .baselineOffset: 1,
+                ]))
+            }
             str.append(NSAttributedString(string: " \(flagLabel.stringValue)", attributes: [
                 .font: NSFont.systemFont(ofSize: 14),
             ]))
             button.attributedTitle = str
-            button.toolTip = "\(title.stringValue)\n\(sub.stringValue)"
+            button.toolTip = "\(title.stringValue)\n\(sub.stringValue)" + (blockInIran ? "\nIP Guard on" : "")
         }
         if !inMenuBar { resizePanel() }
     }
 
     func resizePanel() {
+        guard !animating, !inMenuBar, !panel.isMiniaturized else { return }
         // Fit the content, keeping the top-right corner where the user put it.
         let fit = panel.contentView!.fittingSize
-        let w = compact ? fit.width : min(max(fit.width, 180), 520)
+        let w = min(max(fit.width, 180), 660)
         let old = panel.frame
         var f = NSRect(x: old.maxX - w, y: old.maxY - fit.height, width: w, height: fit.height)
         // Never off screen.
@@ -818,8 +2083,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// openconnect --authenticate runs vpn-sso, which runs this binary as `IPLocator --vpn-sso <url>`: sign in to
+// ADFS with the credentials from Settings → VPN, hand the token to openconnect, and exit. No window.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--vpn-sso" {
+    func fail(_ message: String) -> Never {
+        FileHandle.standardError.write(Data("vpn-sso: \(message)\n".utf8))
+        // openconnect waits for the token on its listener with no timeout: stop it, so the app sees the
+        // failure and shows this message. Only when the parent really is openconnect.
+        var name = [CChar](repeating: 0, count: 256)
+        if proc_name(getppid(), &name, UInt32(name.count)) > 0, String(cString: name) == "openconnect" {
+            kill(getppid(), SIGTERM)
+        }
+        exit(1)
+    }
+    guard let ssoURL = URL(string: CommandLine.arguments[2]) else { fail("bad sign-in URL") }
+    guard let user = DKKeychain.get(DKKeychain.username), let password = DKKeychain.get(DKKeychain.password) else {
+        fail("no username or password in Settings → VPN")
+    }
+    // ADFS always asks for the code; without a 2FA secret it fails there with a clear message.
+    let secret = DKKeychain.get(DKKeychain.totp).flatMap(base32Decode) ?? Data()
+    let signIn = ADFSSignIn(credentials: DKCredentials(username: user, password: password, totpSecret: secret))
+    let done = DispatchSemaphore(value: 0)
+    var failure: String?
+    Task {
+        do { try await signIn.run(ssoURL: ssoURL) } catch { failure = (error as? ADFSError)?.description ?? "\(error.localizedDescription)" }
+        // IP Guard keeps this sign-in page reachable while it blocks, so the VPN can sign in again.
+        if let host = signIn.signInHost { UserDefaults.standard.set(host, forKey: "vpnSignInHost") }
+        done.signal()
+    }
+    done.wait()
+    if let failure { fail(failure) }
+    exit(0)
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.regular)  // shows in the Dock; clicking the Dock icon brings the window back
+
+// App menu (top of the screen while IP Locator is active): Hide and Quit with their usual shortcuts.
+let mainMenu = NSMenu()
+let appMenuItem = NSMenuItem()
+mainMenu.addItem(appMenuItem)
+let appMenu = NSMenu()
+appMenu.addItem(withTitle: "Settings…", action: #selector(AppDelegate.openSettings), keyEquivalent: ",").target = delegate
+appMenu.addItem(.separator())
+appMenu.addItem(withTitle: "Hide IP Locator", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+appMenu.addItem(.separator())
+appMenu.addItem(withTitle: "Quit IP Locator", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+appMenuItem.submenu = appMenu
+app.mainMenu = mainMenu
 app.run()

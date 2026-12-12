@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 NAME="IP Locator"
-VERSION="1.1.0"
+VERSION="2.0.0"
 FINAL="$HOME/Applications/$NAME.app"
 BUILD="$(mktemp -d)"
 # Assemble in a temp folder, then swap: overwriting a signed binary in place makes macOS kill it.
@@ -16,11 +16,16 @@ trap 'rm -rf "$BUILD"' EXIT
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 for arch in arm64 x86_64; do
-  swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift -o "$BUILD/IPLocator-$arch"
+  swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift VPN/*.swift -o "$BUILD/IPLocator-$arch"
 done
 lipo -create "$BUILD/IPLocator-arm64" "$BUILD/IPLocator-x86_64" -output "$APP/Contents/MacOS/IPLocator"
 # Firewall helper for "Block Internet in Iran"; the app installs it as root on first use.
 install -m 755 firewall.sh "$APP/Contents/Resources/iplocator-firewall"
+# VPN: openconnect for Apple Silicon and macOS 15 with its libraries, and the root helper that runs its
+# root-owned copy. (On Intel or older macOS the app says the VPN needs a newer Mac.)
+./bundle-openconnect.sh "$APP/Contents/Resources/openconnect"
+install -m 755 iplocator-vpn-root "$APP/Contents/Resources/openconnect/iplocator-vpn-root"
+tests/check-bundle.sh "$APP/Contents/Resources/openconnect" || { echo "build: bundled openconnect failed its check" >&2; exit 1; }
 
 # Icon: render 1024px PNG, then every size macOS wants, then .icns.
 swiftc -O icon.swift -o "$BUILD/mkicon" 2>/dev/null
@@ -47,8 +52,11 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>1</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSCameraUsageDescription</key><string>To scan the QR code of your VPN's 2FA secret.</string>
   <!-- ip-api.com only answers over plain HTTP; the country lookup is all that goes there. -->
   <key>NSAppTransportSecurity</key><dict>
+    <!-- the VPN sign-in hands its token to openconnect on http://localhost:29786 -->
+    <key>NSAllowsLocalNetworking</key><true/>
     <key>NSExceptionDomains</key><dict>
       <key>ip-api.com</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
     </dict>

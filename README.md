@@ -2,29 +2,24 @@
 
 # IP Locator
 
-A tiny macOS app that floats above your windows and shows your public IP address and where it appears to be from. Handy when you switch VPNs or proxies and want to see at a glance where your traffic exits.
+A small macOS app that floats above your windows and shows your public IP address and where it appears to be from. It can also keep apps from going online from an Iranian IP (**IP Guard**), and connect to a Cisco AnyConnect VPN with Microsoft ADFS sign-in and 2FA in one click (**VPN**).
 
-![Full window](docs/full.png)
-
-Compact mode, showing only the status dot and the flag:
-
-![Compact window](docs/compact.png)
+![Window](docs/full.png)
 
 ## Features
 
-- Country flag, country and city, IP address and ISP.
-- Connection type: `VPN` (a tunnel interface is up), `Proxy` (a system proxy is on) or `Direct`.
+- Country flag, country and city, IP address, ISP and connection type: `VPN` (a tunnel is up), `Proxy` (a system proxy is on) or `Direct`.
 - Status dot: green when traffic leaves from another country than your own, orange when it leaves from your home country, red when there is no internet.
-- Updates every 5 seconds and right away when the network changes. Location is looked up only when the IP changes.
-- Stays on top of other windows. Drag it anywhere; it remembers its position.
-- Three sizes: full, compact (dot and flag), or minimized to the menu bar (dot and flag next to the clock).
-- Starts at login if you want it to.
-- Optional kill switch: block all internet traffic whenever your IP is in Iran (see below).
-- No dependencies, no API keys: one Swift file and one shell script built with the Swift compiler that comes with Xcode Command Line Tools.
+- Updates every 5 seconds and right away when the network changes.
+- Stays on top of other windows, on the desktop you are on. Drag it anywhere; it remembers its position.
+- Minimize it to the Dock (`–`), or move it to the menu bar (⋯ → **Move to Menu Bar**). The menu bar icon's menu shows the same details plus live download and upload speed.
+- **IP Guard**: while your IP is in Iran, block the whole internet or close the apps you choose (see below).
+- **VPN**: Cisco AnyConnect servers, with Microsoft ADFS sign-in and 2FA codes filled in for you (see below).
+- Settings (`⌘,`): how the app opens, whether the menu bar icon is always there, and light, dark or system appearance.
 
 ## Install
 
-Needs macOS 13 or later. Runs on Apple Silicon and Intel Macs.
+Needs macOS 13 or later; runs on Apple Silicon and Intel Macs. The VPN needs Apple Silicon and macOS 15 or later.
 
 ### Download
 
@@ -36,7 +31,7 @@ Needs macOS 13 or later. Runs on Apple Silicon and Intel Macs.
 
 ### Build from source
 
-You need the Xcode Command Line Tools (`xcode-select --install`).
+You need the Xcode Command Line Tools (`xcode-select --install`). Building also needs [Homebrew](https://brew.sh) with `openconnect` installed (`brew install openconnect`): the build bundles openconnect from Homebrew's ready-made builds, and takes `vpnc-script` and the certificate list from your Homebrew.
 
 ```bash
 git clone https://github.com/shayan-ashoori-4/ip-locator.git
@@ -44,18 +39,21 @@ cd ip-locator
 ./build.sh            # builds and opens ~/Applications/IP Locator.app
 ./build.sh --login    # same, and starts it at login
 ./build.sh --dist     # only makes dist/IP-Locator-<version>.dmg and .zip
+tests/run.sh          # unit tests
 ```
 
 ## Use
 
 | Action | How |
 | --- | --- |
-| Compact / expand | Buttons on the window, or double-click it |
-| Minimize to the menu bar | The `–` button |
-| Bring the window back | Click the menu bar icon |
-| Refresh, copy IP | Right-click the window or the menu bar icon |
-| Block internet in Iran on / off | The shield button, or right-click → Block Internet in Iran |
-| Quit | The `✕` button, or right-click → Quit |
+| Menu: refresh, copy IP, VPN, IP Guard, settings, quit | ⋯ on the window, right-click the window, or click the menu bar icon |
+| Minimize to the Dock | `–` on the window |
+| Move to the menu bar / bring the window back | ⋯ → **Move to Menu Bar** / **Show Window**, or click the Dock icon |
+| IP Guard on / off | The **IP Guard** button (Touch ID) |
+| Connect / disconnect the VPN | The **VPN** button (Touch ID) |
+| Settings | `⌘,` or ⋯ → **Settings…** |
+
+![Menu](docs/menu.png)
 
 ### Home country
 
@@ -65,19 +63,20 @@ The dot turns orange when your traffic exits in your home country, meaning it is
 defaults write local.iplocator homeCountry DE
 ```
 
-### Block internet in Iran
+## IP Guard
 
-Click the shield button (or right-click → **Block Internet in Iran**). While it is on, the moment the app sees that your public IP is in Iran, for example because your VPN dropped, it stops all outgoing traffic from the Mac, so no app reaches the internet from an Iranian IP. When your VPN is back and the IP is in another country, traffic flows again by itself.
+Click **IP Guard** (Touch ID turns it on and off). While it is on and your public IP is in Iran, for example because your VPN dropped, it does one of two things (⋯ menu, or Settings → IP Guard):
 
-- The shield is grey when off, green when on and watching, red while it is blocking.
-- The first time you turn it on, macOS asks for your password once. The app installs a small helper, `/Library/PrivilegedHelperTools/iplocator-firewall`, and a sudoers rule, `/etc/sudoers.d/iplocator`, so it can switch the macOS firewall (`pf`) on and off without asking again.
-- What stays open while blocked: traffic through VPN tunnels, your local network (router, printers, AirDrop), DNS and DHCP, a few IP lookup services (so the app can see when your IP leaves Iran), and your VPN servers.
-- VPN servers are learned by themselves: the app notes the servers your VPN client is connected to (V2Ray/Xray, sing-box, Clash/mihomo, Hysteria, OpenVPN, WireGuard and similar), so the VPN can reconnect while the internet is blocked. You can add more under right-click → **VPN Servers to Keep Open…** (IP addresses or host names).
-- The country of every IP is remembered for a day, so going back to a network seen before is decided at once.
-- On an Iranian network the IP lookup services are filtered and do not answer. The app then recognizes the network by Iran's DNS filter (filtered sites resolve to `10.10.34.x`) and keeps the internet blocked.
-- The check runs every 5 seconds and right after any network change, so there can be a few seconds between the VPN dropping and the block starting.
-- Quitting the app lifts the block. Restarting the Mac lifts it too.
-- What it decided and why is written to `~/Library/Logs/IP Locator - guard.log`.
+- **Block the whole internet** (the default): the macOS firewall (`pf`) stops all outgoing traffic, so no app reaches the internet from an Iranian IP. When your IP is outside Iran again, traffic flows again by itself.
+- **Close the chosen apps**: the apps you tick in Settings → IP Guard are closed at once (unsaved work in them is lost) and closed again if opened; they reopen by themselves when your IP is outside Iran again. Everything else stays online.
+
+The button is grey when off, green when on and watching, yellow while paused for a network change, red while it is blocking. While it is on, its shield also shows in the menu bar.
+
+- **Every network change pauses the internet** (Wi-Fi switch, VPN or its proxy on or off) until the new IP is known, usually 1–2 seconds, so nothing slips out in between.
+- **What stays open while blocked**: VPN tunnels, your local network (router, printers, AirDrop), DNS and DHCP, a few IP lookup services (so the app sees when your IP leaves Iran), and your VPN servers. The servers your VPN client is connected to (V2Ray/Xray, sing-box, Clash/mihomo, Hysteria, OpenVPN, WireGuard and similar) are learned by themselves; add more under ⋯ → **VPN Servers to Keep Open…**. The VPN from Settings and its sign-in page stay open too.
+- **On an Iranian network** the IP lookup services are filtered and do not answer. The app then recognizes Iran by its DNS filter (filtered sites resolve to `10.10.34.x`).
+- The first time, macOS asks for your password once: the app installs a small helper, `/Library/PrivilegedHelperTools/iplocator-firewall`, and a sudoers rule, `/etc/sudoers.d/iplocator`.
+- Quitting the app or restarting the Mac lifts the block. What it decided and why is written to `~/Library/Logs/IP Locator - guard.log`.
 
 If you ever need the internet back by hand:
 
@@ -85,31 +84,51 @@ If you ever need the internet back by hand:
 sudo pfctl -a com.apple/iplocator -F all
 ```
 
-To remove the helper completely:
+To remove the helper:
 
 ```bash
 sudo /Library/PrivilegedHelperTools/iplocator-firewall uninstall
 ```
 
-### Stop starting at login
+## VPN
+
+For Cisco AnyConnect servers (as openconnect speaks it). Sign-in works two ways: if the server sends you to **Microsoft ADFS**, the app fills in your username, password and 2FA code there; if the server asks for them itself, openconnect sends them. Other sign-in pages (Okta and the like) are not supported.
+
+![VPN settings](docs/settings-vpn.png)
+
+1. Settings → **VPN**: a name for the button, the server (`vpn.example.com` or `vpn.example.com:443`), your username and password.
+2. If the server asks for a 6-digit code, tick **2FA** and give the app the secret behind your authenticator: **Scan with Camera…** (hold your phone up to the Mac) or **From Image…**. In Google Authenticator: ⋮ → **Transfer accounts** → **Export accounts**; if the export holds several accounts, pick the VPN's. Compare **Code now** with your phone, then **Save**.
+3. Click the VPN button. The first time, macOS asks for your password once to install the VPN helper; after that, Touch ID.
+
+Everything is kept in your Mac's Keychain. The log is at ⋯ → **Show VPN Log**.
+
+How it is put together:
+
+- openconnect 9.21 and its libraries are inside the app, taken from Homebrew's builds for macOS 15 (`arm64_sequoia`). Every Homebrew path compiled into them is pointed at `/var/empty/xx`, so they never load modules, settings or translations from a folder your user can write to.
+- Installing copies them to `/Library/PrivilegedHelperTools/iplocator-vpn` (owned by root) and installs the helper `/Library/PrivilegedHelperTools/iplocator-vpn-root` with the sudoers rule `/etc/sudoers.d/iplocator-vpn`. The helper only ever runs that root-owned copy, with a clean environment, and only to the server pinned at install time; changing the server asks for your password again. When the app's copy changes (an update), it is installed again.
+- The sign-in runs as you, not as root. For ADFS, openconnect starts the app in its command-line mode (`--vpn-sso`) as its "browser".
+
+To remove the VPN helper:
 
 ```bash
-launchctl bootout gui/$(id -u)/local.iplocator
-rm ~/Library/LaunchAgents/local.iplocator.plist
+sudo rm -rf /Library/PrivilegedHelperTools/iplocator-vpn /Library/PrivilegedHelperTools/iplocator-vpn-root /etc/sudoers.d/iplocator-vpn
 ```
 
 ## How it works
 
 - Public IP: [ipify](https://www.ipify.org), with [icanhazip](https://icanhazip.com) and [ifconfig.me](https://ifconfig.me) as fallbacks.
-- Location: [ipwho.is](https://ipwho.is), with [ipinfo.io](https://ipinfo.io), [ipapi.is](https://ipapi.is) and [ip-api.com](https://ip-api.com) as fallbacks. Only your public IP is sent, and only when it changes. While the internet is blocked, only ip-api.com, ifconfig.me and ipapi.is are asked, since they are the ones left open.
-- Requests use the system proxy settings, so the app shows the IP your browser sees. Command-line tools that ignore the system proxy may see a different one.
+- Location: [ipwho.is](https://ipwho.is), with [ipinfo.io](https://ipinfo.io), [ipapi.is](https://ipapi.is) and [ip-api.com](https://ip-api.com) as fallbacks. Only your public IP is sent. The country of each IP is remembered for a day. While the internet is blocked, only ip-api.com, ifconfig.me and ipapi.is are asked, since they are the ones left open.
+- Requests use the system proxy settings, so the app shows the IP your browser sees.
 
 ## Files
 
-- `main.swift`: the whole app.
-- `icon.swift`: draws the app icon (`icon.png`).
-- `firewall.sh`: the firewall helper for blocking the internet in Iran.
-- `build.sh`: builds the universal app bundle, its icon, the optional login item and the release files.
+- `main.swift`: the app.
+- `VPN/`: TOTP codes, 2FA import (text, `otpauth://`, Google Authenticator export QR, camera), Keychain, ADFS sign-in, openconnect output.
+- `firewall.sh`: the IP Guard firewall helper.
+- `iplocator-vpn-root`: the VPN helper.
+- `bundle-openconnect.sh`: puts openconnect and its libraries into the app.
+- `build.sh`: builds the app, its icon, the optional login item and the release files.
+- `tests/`: `run.sh` (unit tests), `check-bundle.sh`, `check-helper.sh`, `check-sso-fail.sh`.
 
 ## License
 

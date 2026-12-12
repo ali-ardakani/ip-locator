@@ -1,0 +1,98 @@
+#!/bin/sh
+# Root helper for the VPN, run without a password via sudo (rule: /etc/sudoers.d/iplocator-vpn).
+# It only connects openconnect to the one server pinned at install time, or disconnects it, and it only
+# ever runs the root-owned copy of openconnect in /Library/PrivilegedHelperTools/iplocator-vpn.
+#   iplocator-vpn-root connect FINGERPRINT CONNECT_URL [RESOLVE]   (cookie on stdin)
+#   iplocator-vpn-root disconnect
+#   iplocator-vpn-root install USER HOST   (as root, from inside the app: copies openconnect, pins HOST,
+#                                    installs this helper and the sudoers rule)
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+DIR=/Library/PrivilegedHelperTools/iplocator-vpn
+SELF=/Library/PrivilegedHelperTools/iplocator-vpn-root
+RULE=/etc/sudoers.d/iplocator-vpn
+OPENCONNECT="$DIR/bin/openconnect"
+PIDFILE=/var/run/iplocator-vpn.pid
+
+# Reject anything outside a small character set (also rules out newlines), then match the pattern.
+valid() {
+  case $2 in '' | *[!A-Za-z0-9.:/+=_~-]*) return 1 ;; esac
+  printf '%s' "$2" | grep -Eqx "$1"
+}
+
+die() { echo "iplocator-vpn-root: $1" >&2; exit 2; }
+
+case "${1:-}" in
+connect)
+  [ $# -eq 3 ] || [ $# -eq 4 ] || die "usage: connect FINGERPRINT CONNECT_URL [RESOLVE]"
+  fp=$2 url=$3 resolve=${4:-}
+  host=$(cat "$DIR/allowed-host" 2>/dev/null) || die "no server pinned; reinstall from the app"
+  valid '[A-Za-z0-9.-]+' "$host" || die "bad pinned server"
+  HOST=$(printf '%s' "$host" | sed 's/\./\\./g')
+  valid 'pin-sha256:[A-Za-z0-9+/=]+|(sha1:|sha256:)?[A-Fa-f0-9:]{40,}' "$fp" || die "bad server fingerprint"
+  valid "https://$HOST(:[0-9]{1,5})?(/[A-Za-z0-9._~/+=-]*)?" "$url" || die "connect URL is not the VPN server"
+  if [ -n "$resolve" ]; then
+    valid "$HOST:[0-9A-Fa-f.:]+" "$resolve" || die "bad resolve value"
+    set -- "--resolve=$resolve"
+  else
+    set --
+  fi
+  [ -x "$OPENCONNECT" ] || die "openconnect is not installed; reinstall from the app"
+  # A clean environment: sudo keeps the caller's HOME, and p11-kit loads modules from ~/.config/pkcs11,
+  # which any of the user's programs can write. Nothing of the caller's reaches openconnect as root.
+  exec env -i PATH="$PATH" HOME=/var/root LANG=C \
+    "$OPENCONNECT" --protocol=anyconnect --cookie-on-stdin --servercert "$fp" "$@" \
+    --script="$DIR/vpnc-script" --background --pid-file="$PIDFILE" "$url"
+  ;;
+disconnect)
+  [ $# -eq 1 ] || die "usage: disconnect"
+  # SIGTERM: openconnect logs off and restores routes/DNS.
+  if [ -f "$PIDFILE" ]; then kill -TERM "$(cat "$PIDFILE")" 2>/dev/null || true; fi
+  pkill -TERM -x openconnect || true
+  i=0
+  while pgrep -qx openconnect && [ $i -lt 20 ]; do i=$((i + 1)); sleep 0.5; done
+  if pgrep -qx openconnect; then
+    # Not answering signals: kill it. The tunnel and its routes go away with it.
+    for pid in $(pgrep -x openconnect); do
+      kill -KILL "$pid" 2>/dev/null || true
+      rm -f "/var/run/vpnc/defaultroute.$pid" "/var/run/vpnc/resolv.conf-backup.$pid"
+    done
+    sleep 1
+    pgrep -qx openconnect && die "openconnect did not stop"
+    echo "iplocator-vpn-root: openconnect did not answer SIGTERM; killed it" >&2
+  fi
+  rm -f "$PIDFILE"
+  ;;
+install)
+  [ $# -eq 3 ] || die "usage: install USER HOST"
+  # Only the copy inside the app installs: never the installed helper, which sudo runs without a password.
+  src=$(cd "$(dirname "$0")" && pwd -P)
+  case "$src" in */*.app/Contents/Resources/openconnect) ;; *) die "install runs only from inside the app" ;; esac
+  [ "$(id -u)" -eq 0 ] || { echo "iplocator-vpn-root: run as root" >&2; exit 1; }
+  user=$2 host=$3
+  printf '%s' "$user" | grep -Eqx '[A-Za-z0-9._-]+' || die "bad user name"
+  printf '%s' "$host" | grep -Eqx '[A-Za-z0-9.-]+' || die "bad server host"
+  [ -x "$src/bin/openconnect" ] || die "the app has no openconnect"
+  tmp="$DIR.new"
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  cp -R "$src/bin" "$src/lib" "$tmp/"
+  cp "$src/vpnc-script" "$src/cert.pem" "$src/VERSION" "$tmp/"
+  printf '%s\n' "$host" > "$tmp/allowed-host"
+  chown -R root:wheel "$tmp"
+  chmod -R go-w,u+rwX "$tmp"
+  xattr -dr com.apple.quarantine "$tmp" 2>/dev/null || true
+  rm -rf "$DIR"
+  mv "$tmp" "$DIR"
+  install -o root -g wheel -m 755 "$src/iplocator-vpn-root" "$SELF"
+  rule=$(mktemp)
+  echo "$user ALL=(root) NOPASSWD: $SELF" > "$rule"
+  visudo -cf "$rule" >/dev/null || { rm -f "$rule"; die "sudoers rule failed validation"; }
+  install -o root -g wheel -m 440 "$rule" "$RULE"
+  rm -f "$rule"
+  echo "iplocator-vpn-root: installed for $user, server $host"
+  ;;
+*)
+  die "usage: connect FINGERPRINT CONNECT_URL [RESOLVE] | disconnect | install USER HOST"
+  ;;
+esac
