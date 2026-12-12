@@ -1,9 +1,13 @@
 #!/bin/bash
-# Build "IP Locator.app" into ~/Applications. Pass --login to also start it at login.
+# Build "IP Locator.app" (universal: Apple Silicon + Intel).
+#   ./build.sh           install into ~/Applications and open it
+#   ./build.sh --login   same, and start it at login
+#   ./build.sh --zip     only make dist/IP-Locator-<version>.zip for a GitHub release
 set -euo pipefail
 cd "$(dirname "$0")"
 
 NAME="IP Locator"
+VERSION="1.0.0"
 FINAL="$HOME/Applications/$NAME.app"
 BUILD="$(mktemp -d)"
 # Assemble in a temp folder, then swap: overwriting a signed binary in place makes macOS kill it.
@@ -11,7 +15,10 @@ APP="$BUILD/$NAME.app"
 trap 'rm -rf "$BUILD"' EXIT
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/IPLocator"
+for arch in arm64 x86_64; do
+  swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift -o "$BUILD/IPLocator-$arch"
+done
+lipo -create "$BUILD/IPLocator-arm64" "$BUILD/IPLocator-x86_64" -output "$APP/Contents/MacOS/IPLocator"
 
 # Icon: render 1024px PNG, then every size macOS wants, then .icns.
 swiftc -O icon.swift -o "$BUILD/mkicon" 2>/dev/null
@@ -34,13 +41,23 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>IPLocator</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 EOF
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+
+if [[ "${1:-}" == "--zip" ]]; then
+  mkdir -p dist
+  ZIP="dist/IP-Locator-$VERSION.zip"
+  rm -f "$ZIP"
+  ditto -c -k --keepParent "$APP" "$ZIP"  # ditto keeps the bundle's signature and attributes
+  echo "Built $ZIP"
+  exit 0
+fi
+
 mkdir -p "$(dirname "$FINAL")"
 rm -rf "$FINAL"
 mv "$APP" "$FINAL"
