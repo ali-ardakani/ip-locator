@@ -71,10 +71,13 @@ Click the shield button (or right-click → **Block Internet in Iran**). While i
 
 - The shield is grey when off, green when on and watching, red while it is blocking.
 - The first time you turn it on, macOS asks for your password once. The app installs a small helper, `/Library/PrivilegedHelperTools/iplocator-firewall`, and a sudoers rule, `/etc/sudoers.d/iplocator`, so it can switch the macOS firewall (`pf`) on and off without asking again.
-- What stays open while blocked: traffic through VPN tunnels, your local network (router, printers, AirDrop), DNS and DHCP, and the addresses under right-click → **VPN Servers to Keep Open…**.
-- Add your VPN servers there (IP addresses or host names): a VPN app can only reconnect while blocked if its server is on that list. Without it, turn the shield off, connect the VPN, and turn the shield back on.
+- What stays open while blocked: traffic through VPN tunnels, your local network (router, printers, AirDrop), DNS and DHCP, a few IP lookup services (so the app can see when your IP leaves Iran), and your VPN servers.
+- VPN servers are learned by themselves: the app notes the servers your VPN client is connected to (V2Ray/Xray, sing-box, Clash/mihomo, Hysteria, OpenVPN, WireGuard and similar), so the VPN can reconnect while the internet is blocked. You can add more under right-click → **VPN Servers to Keep Open…** (IP addresses or host names).
+- The country of every IP is remembered for a day, so going back to a network seen before is decided at once.
+- On an Iranian network the IP lookup services are filtered and do not answer. The app then recognizes the network by Iran's DNS filter (filtered sites resolve to `10.10.34.x`) and keeps the internet blocked.
 - The check runs every 5 seconds and right after any network change, so there can be a few seconds between the VPN dropping and the block starting.
 - Quitting the app lifts the block. Restarting the Mac lifts it too.
+- What it decided and why is written to `~/Library/Logs/IP Locator - guard.log`.
 
 If you ever need the internet back by hand:
 
@@ -98,7 +101,7 @@ rm ~/Library/LaunchAgents/local.iplocator.plist
 ## How it works
 
 - Public IP: [ipify](https://www.ipify.org), with [icanhazip](https://icanhazip.com) and [ifconfig.me](https://ifconfig.me) as fallbacks.
-- Location: [ipwho.is](https://ipwho.is), with [ipinfo.io](https://ipinfo.io) as a fallback. Only your public IP is sent, and only when it changes.
+- Location: [ipwho.is](https://ipwho.is), with [ipinfo.io](https://ipinfo.io), [ipapi.is](https://ipapi.is) and [ip-api.com](https://ip-api.com) as fallbacks. Only your public IP is sent, and only when it changes. While the internet is blocked, only ip-api.com, ifconfig.me and ipapi.is are asked, since they are the ones left open.
 - Requests use the system proxy settings, so the app shows the IP your browser sees. Command-line tools that ignore the system proxy may see a different one.
 
 ## Files
