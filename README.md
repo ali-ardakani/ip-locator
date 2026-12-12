@@ -27,8 +27,8 @@ Needs macOS 13 or later. Runs on Apple Silicon and Intel Macs.
 
 ### Download
 
-1. Download `IP-Locator-<version>.zip` from the [latest release](https://github.com/shayan-ashoori-4/ip-locator/releases/latest) and unzip it.
-2. Move `IP Locator.app` to your Applications folder.
+1. Download `IP-Locator-<version>.dmg` from the [latest release](https://github.com/shayan-ashoori-4/ip-locator/releases/latest) and open it. (A `.zip` is there too.)
+2. Drag `IP Locator.app` onto the Applications shortcut.
 3. The app is not notarized by Apple, so macOS blocks it the first time. Do one of these:
    - Open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
    - Or run: `xattr -dr com.apple.quarantine "/Applications/IP Locator.app"`
@@ -42,7 +42,7 @@ git clone https://github.com/shayan-ashoori-4/ip-locator.git
 cd ip-locator
 ./build.sh            # builds and opens ~/Applications/IP Locator.app
 ./build.sh --login    # same, and starts it at login
-./build.sh --zip      # only makes dist/IP-Locator-<version>.zip
+./build.sh --dist     # only makes dist/IP-Locator-<version>.dmg and .zip
 ```
 
 ## Use
@@ -80,7 +80,7 @@ rm ~/Library/LaunchAgents/local.iplocator.plist
 
 - `main.swift`: the whole app.
 - `icon.swift`: draws the app icon (`icon.png`).
-- `build.sh`: builds the universal app bundle, its icon, the optional login item and the release zip.
+- `build.sh`: builds the universal app bundle, its icon, the optional login item and the release files.
 
 ## License
 

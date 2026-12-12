@@ -2,7 +2,7 @@
 # Build "IP Locator.app" (universal: Apple Silicon + Intel).
 #   ./build.sh           install into ~/Applications and open it
 #   ./build.sh --login   same, and start it at login
-#   ./build.sh --zip     only make dist/IP-Locator-<version>.zip for a GitHub release
+#   ./build.sh --dist    only make dist/IP-Locator-<version>.dmg and .zip for a GitHub release
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -49,12 +49,22 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 
-if [[ "${1:-}" == "--zip" ]]; then
+if [[ "${1:-}" == "--dist" || "${1:-}" == "--zip" ]]; then
   mkdir -p dist
   ZIP="dist/IP-Locator-$VERSION.zip"
   rm -f "$ZIP"
   ditto -c -k --keepParent "$APP" "$ZIP"  # ditto keeps the bundle's signature and attributes
   echo "Built $ZIP"
+
+  # DMG: the app next to a shortcut to Applications, to drag it in.
+  DMG="dist/IP-Locator-$VERSION.dmg"
+  STAGE="$BUILD/dmg"
+  mkdir -p "$STAGE"
+  ditto "$APP" "$STAGE/$NAME.app"
+  ln -s /Applications "$STAGE/Applications"
+  rm -f "$DMG"
+  hdiutil create -quiet -volname "$NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+  echo "Built $DMG"
   exit 0
 fi
 
