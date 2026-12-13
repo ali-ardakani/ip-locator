@@ -529,6 +529,21 @@ func installDKHelper(host: String) -> String? {
     return nil
 }
 
+/// Touch ID (or the Mac password), handing back the context it passed: the Secure Enclave key then takes it
+/// without asking again.
+func touchIDContext(_ reason: String, then done: @escaping (LAContext?, String) -> Void) {
+    NSApp.activate(ignoringOtherApps: true)
+    let ctx = LAContext()
+    var err: NSError?
+    guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+        done(nil, "Touch ID unavailable: \(err?.localizedDescription ?? "unknown")")
+        return
+    }
+    ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, e in
+        DispatchQueue.main.async { done(ok ? ctx : nil, e?.localizedDescription ?? "") }
+    }
+}
+
 /// Ask for Touch ID (or the Mac password if Touch ID is not available).
 func touchID(_ reason: String, then done: @escaping (Bool, String) -> Void) {
     // A menu-bar-only app must be active, or macOS may not show the prompt.
@@ -548,6 +563,8 @@ func touchID(_ reason: String, then done: @escaping (Bool, String) -> Void) {
 // MARK: - Firewall: block the internet while the IP is in Iran
 
 /// Root-owned copy of firewall.sh, runnable through sudo without a password (see firewall.sh).
+/// The app's bundle id before it was renamed IP Guard (settings move over once, and Reset removes them too).
+let oldBundleID = "local.iplocator"
 let helperPath = "/Library/PrivilegedHelperTools/iplocator-firewall"
 let sudoersPath = "/etc/sudoers.d/iplocator"
 
@@ -778,6 +795,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     var dkRetries = 0
     var dkRetryTimer: Timer?
     var dkPolledOnce = false
+    /// Settings → VPN: the username (not a secret); the password and 2FA secret are sealed to the Secure Enclave
+    /// (SecretStore.swift) and unlocked with the Touch ID of a connect, then kept in memory until the app quits.
+    var vpnUsername: String {
+        get { defaults.string(forKey: "vpnUsername") ?? "" }
+        set { defaults.set(newValue, forKey: "vpnUsername") }
+    }
+    let secretsDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("IP Guard/VPN")
+    var secretFiles: SecretFiles { SecretFiles(dir: secretsDir) }
+    var vpnUnlocked: (password: String, totp: String?)?
     /// Settings → VPN: reconnect by itself when the VPN drops (on unless turned off).
     var vpnAutoReconnect: Bool {
         get { defaults.object(forKey: "vpnAutoReconnect") as? Bool ?? true }
@@ -1357,6 +1384,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                                 target: self, action: #selector(showInDockChanged(_:)))
             dock.state = showInDock ? .on : .off
 
+            let reset = NSButton(title: "Reset Everything…", target: self, action: #selector(resetEverything))
+
             let look = NSSegmentedControl(labels: ["System", "Light", "Dark"], trackingMode: .selectOne,
                                           target: self, action: #selector(themeChanged(_:)))
             look.selectedSegment = themes.firstIndex(of: theme) ?? 2
@@ -1406,6 +1435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                 [label("Dock:"), dock],
                 [label("Menu bar:"), icon],
                 [label("Appearance:"), look],
+                [label("Start over:"), reset],
             ])
             let guardGrid = makeGrid([
                 [label("While IP is in Iran:"), mode],
@@ -1524,19 +1554,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         secretReveal.setShown(false)
         vpnNameField.stringValue = defaults.string(forKey: "vpnName") ?? ""
         vpnServerField.stringValue = vpnServer
-        // The username is shown, so it is read (once); password and secret only say whether they are saved.
-        vpnUserField.stringValue = DKKeychain.has(DKKeychain.username) ? DKKeychain.get(DKKeychain.username) ?? "" : ""
+        // Password and 2FA secret only say whether they are saved; reading them needs Touch ID.
+        vpnUserField.stringValue = vpnUsername
         vpnPasswordField.stringValue = ""
-        vpnPasswordField.placeholderString = !DKKeychain.has(DKKeychain.password) ? "Password" : "Saved (leave empty to keep)"
+        vpnPasswordField.placeholderString = !vpnHasSecret("password") ? "Password" : "Saved, locked by Touch ID (leave empty to keep)"
         vpnTwoFactorBox.state = vpnTwoFactor ? .on : .off
         vpnAutoBox.state = vpnAutoReconnect ? .on : .off
         vpnSecretField.stringValue = ""
         vpnPendingSecret = nil
-        vpnSavedSecret = vpnTwoFactor && DKKeychain.has(DKKeychain.totp)
-            ? DKKeychain.get(DKKeychain.totp).flatMap(base32Decode).map {
-                OTPAccount(name: "", issuer: "", secret: $0, algorithm: .sha1, digits: 6) }
-            : nil
-        vpnSecretField.placeholderString = !DKKeychain.has(DKKeychain.totp) ? "Scan the QR code, or paste the secret" : "Saved (leave empty to keep)"
+        // The saved secret's code shows only once a connect has unlocked it.
+        vpnSavedSecret = vpnTwoFactor ? vpnUnlocked?.totp.flatMap(base32Decode).map {
+            OTPAccount(name: "", issuer: "", secret: $0, algorithm: .sha1, digits: 6) } : nil
+        vpnSecretField.placeholderString = !vpnHasSecret("totp") ? "Scan the QR code, or paste the secret" : "Saved, locked by Touch ID (leave empty to keep)"
         vpnStatus.stringValue = ""
         passwordReveal.refresh()
         secretReveal.refresh()
@@ -1630,24 +1659,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         guard serverHost(server) != nil else { vpnSay("Enter the server, like vpn.example.com:443.", error: true); return }
         guard !user.isEmpty else { vpnSay("Enter the username.", error: true); return }
         let password = vpnPasswordField.stringValue
-        guard !password.isEmpty || DKKeychain.has(DKKeychain.password) else { vpnSay("Enter the password.", error: true); return }
+        guard !password.isEmpty || vpnHasSecret("password") else { vpnSay("Enter the password.", error: true); return }
         let twoFactor = vpnTwoFactorBox.state == .on
         var newSecret: OTPAccount?
         if twoFactor {
             newSecret = vpnPendingSecret ?? (vpnSecretField.stringValue.isEmpty ? nil : parseOTPText(vpnSecretField.stringValue).first)
             if !vpnSecretField.stringValue.isEmpty, newSecret == nil { vpnSay("That is not a 2FA secret.", error: true); return }
-            guard newSecret != nil || DKKeychain.has(DKKeychain.totp) else {
+            guard newSecret != nil || vpnHasSecret("totp") else {
                 vpnSay("Scan the 2FA QR code, or paste the secret.", error: true); return
             }
             if let a = newSecret, a.algorithm != .sha1 || a.digits != 6 {
                 vpnSay("This account uses \(a.digits)-digit codes with \(a.algorithm); only the usual 6-digit codes work.", error: true); return
             }
         }
-        guard DKKeychain.set(DKKeychain.username, user),
-              password.isEmpty || DKKeychain.set(DKKeychain.password, password),
-              newSecret.map({ DKKeychain.set(DKKeychain.totp, base32Encode($0.secret)) }) ?? true else {
-            vpnSay("Could not save to the Keychain.", error: true); return
+        // Sealing needs only the public key: no Touch ID to save.
+        do {
+            if !password.isEmpty || newSecret != nil {
+                let key = try EnclaveKey.load(dir: secretsDir)
+                if !password.isEmpty {
+                    try secretFiles.save("password", password, to: key.publicKey)
+                    if vpnUnlocked != nil { vpnUnlocked?.password = password }
+                }
+                if let a = newSecret {
+                    let b32 = base32Encode(a.secret)
+                    try secretFiles.save("totp", b32, to: key.publicKey)
+                    if vpnUnlocked != nil { vpnUnlocked?.totp = b32 }
+                }
+            }
+        } catch {
+            vpnSay("Could not save: \(error.localizedDescription)", error: true); return
         }
+        vpnUsername = user
         vpnServer = server
         vpnName = vpnNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         vpnTwoFactor = twoFactor
@@ -1678,6 +1720,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     @objc func startModeChanged(_ s: NSPopUpButton) { startMode = startModes[max(0, s.indexOfSelectedItem)] }
     @objc func alwaysIconChanged(_ b: NSButton) { alwaysShowIcon = b.state == .on; applyMode() }
+
+    /// Removes everything IP Guard keeps: settings, the VPN's secrets, logs, and the helpers it installed (as root,
+    /// so macOS asks for the password). The VPN disconnects, the internet is unblocked, and the app quits: like
+    /// before it was ever installed, for a clean test.
+    @objc func resetEverything() {
+        let a = NSAlert()
+        a.messageText = "Reset everything?"
+        a.informativeText = "IP Guard forgets all its settings and the VPN's server, username, password and 2FA secret, "
+            + "and removes the helpers it installed (your Mac password is asked for that). The VPN disconnects, "
+            + "the internet is unblocked, and IP Guard quits. To finish, move the app to the Trash."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Reset and Quit")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        dkWantUp = false
+        dkRetryTimer?.invalidate()
+        // VPN off and internet back while the helpers are still there.
+        if processRunning("openconnect", user: "root") {
+            _ = run("/bin/sh", ["-c", "/usr/bin/sudo -n \"$0\" disconnect", DKPaths.helper])
+        }
+        if blocked { _ = runHelper(["unblock"]) }
+        // The helpers and their sudoers rules, as root.
+        var root = "if [ -x '\(helperPath)' ]; then '\(helperPath)' uninstall; fi; "
+        root += "/bin/rm -rf " + [DKPaths.installed, DKPaths.helper, DKPaths.sudoers, helperPath, sudoersPath]
+            .map { "'\($0)'" }.joined(separator: " ")
+        var err: NSDictionary?
+        NSAppleScript(source: "do shell script \"\(root)\" with administrator privileges with prompt "
+                      + "\"IP Guard needs your password to remove its helpers.\"")?.executeAndReturnError(&err)
+        if err != nil { glog("reset: helpers not removed (no password)") }
+        // The VPN's secrets (and any left in the Keychain from before), settings and logs.
+        try? FileManager.default.removeItem(at: secretsDir.deletingLastPathComponent())
+        for item in [DKKeychain.username, DKKeychain.password, DKKeychain.totp] where DKKeychain.has(item) { DKKeychain.delete(item) }
+        for d in [Bundle.main.bundleIdentifier, oldBundleID].compactMap({ $0 }) { defaults.removePersistentDomain(forName: d) }
+        defaults.synchronize()
+        for f in [guardLog, dkLog] { try? FileManager.default.removeItem(atPath: f) }
+        exit(0)  // not NSApp.terminate: that would save the window's place again
+    }
 
     @objc func showInDockChanged(_ b: NSButton) {
         showInDock = b.state == .on
@@ -1716,20 +1796,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         }
     }
 
-    /// Settings → VPN has everything it needs, checked without reading any secret (no Keychain prompt).
-    var vpnLooksSetUp: Bool {
-        serverHost(vpnServer) != nil && DKKeychain.has(DKKeychain.username) && DKKeychain.has(DKKeychain.password)
-            && (!vpnTwoFactor || DKKeychain.has(DKKeychain.totp))
+    /// A secret saved: sealed, or still in the Keychain from before (moved on the next connect).
+    func vpnHasSecret(_ name: String) -> Bool {
+        secretFiles.has(name) || DKKeychain.has(name == "password" ? DKKeychain.password : DKKeychain.totp)
     }
 
-    /// The server and credentials Settings → VPN holds, or nil when something is missing.
+    /// Settings → VPN has everything it needs, checked without reading any secret.
+    var vpnLooksSetUp: Bool {
+        serverHost(vpnServer) != nil && (!vpnUsername.isEmpty || DKKeychain.has(DKKeychain.username))
+            && vpnHasSecret("password") && (!vpnTwoFactor || vpnHasSecret("totp"))
+    }
+
+    /// Unlocks the sealed secrets with the Touch ID just given (no second prompt) and keeps them in memory.
+    /// Secrets still in the Keychain from before are moved first, once. Returns an error message, or nil.
+    func vpnUnlock(context: LAContext) -> String? {
+        do {
+            let key = try EnclaveKey.load(dir: secretsDir, context: context)
+            if vpnUsername.isEmpty, let u = DKKeychain.get(DKKeychain.username) { vpnUsername = u }
+            for (name, item) in [("password", DKKeychain.password), ("totp", DKKeychain.totp)]
+            where !secretFiles.has(name) && DKKeychain.has(item) {
+                guard let v = DKKeychain.get(item) else { return "Could not read the \(name) from the Keychain." }
+                try secretFiles.save(name, v, to: key.publicKey)
+                DKKeychain.delete(item)
+            }
+            if secretFiles.has("password") { DKKeychain.delete(DKKeychain.username) }
+            let password = try secretFiles.open("password", with: key)
+            let totp = secretFiles.has("totp") ? try secretFiles.open("totp", with: key) : nil
+            vpnUnlocked = (password, totp)
+            return nil
+        } catch {
+            return "Could not unlock the VPN password: \(error.localizedDescription)"
+        }
+    }
+
+    /// The server and credentials, or nil when something is missing or not unlocked yet.
     func vpnSetup() -> (server: String, user: String, password: String, secret: String?)? {
-        guard serverHost(vpnServer) != nil,
-              let user = DKKeychain.get(DKKeychain.username), !user.isEmpty,
-              let password = DKKeychain.get(DKKeychain.password), !password.isEmpty else { return nil }
-        guard vpnTwoFactor else { return (vpnServer, user, password, nil) }
-        guard let secret = DKKeychain.get(DKKeychain.totp), base32Decode(secret) != nil else { return nil }
-        return (vpnServer, user, password, secret)
+        guard serverHost(vpnServer) != nil, !vpnUsername.isEmpty, let u = vpnUnlocked, !u.password.isEmpty else { return nil }
+        guard vpnTwoFactor else { return (vpnServer, vpnUsername, u.password, nil) }
+        guard let secret = u.totp, base32Decode(secret) != nil else { return nil }
+        return (vpnServer, vpnUsername, u.password, secret)
     }
 
     @objc func dkToggle() {
@@ -1753,8 +1858,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         }
         switch dkState {
         case .off, .failed:
-            touchID("connect to \(vpnName)") { ok, why in
-                guard ok else { self.dkAuthFailed(why); return }
+            touchIDContext("connect to \(vpnName)") { ctx, why in
+                guard let ctx else { self.dkAuthFailed(why); return }
+                if let err = self.vpnUnlock(context: ctx) { self.dkError = err; self.setDK(.failed); self.renderDK(); return }
                 self.dkWantUp = true
                 self.dkRetries = 0
                 self.dkConnect()
@@ -1809,8 +1915,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                                            attributes: [.posixPermissions: 0o600])
             tokenFile = path
         }
+        // vpn-sso (run by openconnect) reads the credentials from a file only this user can read, deleted below.
+        let credentials = try? writeVPNCredentials(user: setup.user, password: setup.password, totp: setup.secret)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: DKPaths.signInOpenconnect)
+        if let credentials {
+            p.environment = ProcessInfo.processInfo.environment.merging(["IPL_VPN_CREDENTIALS": credentials]) { _, new in new }
+        }
         p.arguments = authenticateArguments(ssoBrowser: DKPaths.bundled.appendingPathComponent("vpn-sso"),
                                             server: setup.server, user: setup.user, tokenFile: tokenFile)
         let input = Pipe(), output = Pipe()
@@ -1819,11 +1930,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         p.standardError = log
         p.terminationHandler = { [weak self] proc in
             if let tokenFile { try? FileManager.default.removeItem(atPath: tokenFile) }
+            if let credentials { try? FileManager.default.removeItem(atPath: credentials) }
             let out = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             DispatchQueue.main.async { self?.dkAuthenticated(proc, out) }
         }
         do { try p.run() } catch {
             if let tokenFile { try? FileManager.default.removeItem(atPath: tokenFile) }
+            if let credentials { try? FileManager.default.removeItem(atPath: credentials) }
             dkError = "Cannot run openconnect: \(error.localizedDescription)"
             setDK(.failed)
             return
@@ -1958,6 +2071,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     func dkAutoConnect() {
         dkRetryTimer = nil
         guard dkWantUp, dkState == .off || dkState == .failed else { renderDK(); return }
+        // After the app restarted, the secrets are locked until a Touch ID: ask for a click instead.
+        if vpnUnlocked == nil {
+            dkWantUp = false
+            dkRetries = 0
+            dkError = "The VPN dropped. Click to reconnect (Touch ID)."
+            dkState = .failed
+            notify("\(vpnName) dropped. Click it to reconnect (Touch ID).")
+            renderDK()
+            return
+        }
         guard vpnLooksSetUp, dkHelperCurrent else {
             dkWantUp = false
             dkRetries = 0
@@ -2396,7 +2519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 }
 
 // The app was called IP Locator until 2026-12-13: its settings move over on the first launch under the new name.
-migrateSettings(from: "local.iplocator", to: .standard)
+migrateSettings(from: oldBundleID, to: .standard)
 
 // openconnect --authenticate runs vpn-sso, which runs this binary as `IPGuard --vpn-sso <url>`: sign in to
 // ADFS with the credentials from Settings → VPN, hand the token to openconnect, and exit. No window.
@@ -2412,11 +2535,13 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--vpn-sso" {
         exit(1)
     }
     guard let ssoURL = URL(string: CommandLine.arguments[2]) else { fail("bad sign-in URL") }
-    guard let user = DKKeychain.get(DKKeychain.username), let password = DKKeychain.get(DKKeychain.password) else {
+    // From the app, in a file only this user can read (writeVPNCredentials); the app deletes it afterwards.
+    guard let path = ProcessInfo.processInfo.environment["IPL_VPN_CREDENTIALS"], let creds = readVPNCredentials(path) else {
         fail("no username or password in Settings → VPN")
     }
+    let user = creds.user, password = creds.password
     // ADFS always asks for the code; without a 2FA secret it fails there with a clear message.
-    let secret = DKKeychain.get(DKKeychain.totp).flatMap(base32Decode) ?? Data()
+    let secret = creds.totp.flatMap(base32Decode) ?? Data()
     let signIn = ADFSSignIn(credentials: DKCredentials(username: user, password: password, totpSecret: secret))
     let done = DispatchSemaphore(value: 0)
     var failure: String?

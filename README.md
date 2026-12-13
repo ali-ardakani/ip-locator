@@ -2,7 +2,7 @@
 
 # IP Guard
 
-*Formerly IP Locator. Updating keeps your settings; macOS asks once more about the Keychain (see [VPN](#vpn)).*
+*Formerly IP Locator. Updating keeps your settings.*
 
 A small macOS app that keeps your Mac from going online with an Iranian IP (**Guard**), connects to a Cisco AnyConnect VPN with Microsoft ADFS sign-in and 2FA in one click and reconnects it by itself (**VPN**), and shows your public IP address and where it appears to be from. It floats above your windows or sits in the menu bar.
 
@@ -17,7 +17,7 @@ A small macOS app that keeps your Mac from going online with an Iranian IP (**Gu
 - Minimize it to the Dock (`–`), or move it to the menu bar (⋯ → **Move to Menu Bar**). The menu bar icon's menu shows the same details plus live download and upload speed.
 - **Guard**: while your IP is in Iran, block the whole internet or close the apps you choose (see below).
 - **VPN**: Cisco AnyConnect servers, with Microsoft ADFS sign-in and 2FA codes filled in for you (see below).
-- Settings (`⌘,`): how the app opens, whether it shows in the Dock (off: menu bar only), whether the menu bar icon is always there, and light, dark or system appearance.
+- Settings (`⌘,`): **Reset Everything…** (start over as if never installed), how the app opens, whether it shows in the Dock (off: menu bar only), whether the menu bar icon is always there, and light, dark or system appearance.
 
 ## Install
 
@@ -106,7 +106,7 @@ For Cisco AnyConnect servers (as openconnect speaks it). Sign-in works two ways:
 
 If the VPN drops on its own (the server ends the session, the network goes away), it reconnects by itself, without Touch ID: after 5, 15 and 30 seconds, then every minute, up to 10 tries. It never reconnects after you disconnect it, and it stops at once if the server refuses your password or 2FA code, so retries cannot lock your account. Click the button while it waits to stop it, or untick **Reconnect** in Settings → VPN.
 
-Everything is kept in your Mac's Keychain. The first time, macOS asks whether `IPGuardKeychain` may use each of the three items: enter your Mac password and choose **Always Allow**. That small program does every Keychain read and write, answers only IP Locator, and stays the same across updates, so the answer lasts. The log is at ⋯ → **Show VPN Log**.
+Your password and 2FA secret are locked with Touch ID: they are encrypted with a key kept in your Mac's Secure Enclave, which only your fingerprint (or Mac password) unlocks, so no other program can read them and macOS never asks for your Keychain password. The Touch ID you give to connect is the only prompt; after that they stay in memory until the app quits, so the VPN can reconnect by itself. After the app restarts, a dropped VPN waits for your click (Touch ID). Secrets saved by an older version move over by themselves the first time you connect. The log is at ⋯ → **Show VPN Log**.
 
 How it is put together:
 
@@ -129,8 +129,8 @@ sudo rm -rf /Library/PrivilegedHelperTools/iplocator-vpn /Library/PrivilegedHelp
 ## Files
 
 - `main.swift`: the app.
-- `VPN/`: TOTP codes, 2FA import (text, `otpauth://`, Google Authenticator export QR, camera), Keychain, ADFS sign-in, openconnect output.
-- `keychain/`: `IPGuardKeychain`, the Keychain reader, kept as a built binary so it stays the same across updates; `keychain/build.sh` rebuilds it when its source changes.
+- `VPN/`: TOTP codes, 2FA import (text, `otpauth://`, Google Authenticator export QR, camera), the Secure Enclave secret store, ADFS sign-in, openconnect output.
+- `keychain/`: `IPGuardKeychain`, used only to move VPN secrets saved by older versions out of the Keychain.
 - `firewall.sh`: the Guard firewall helper.
 - `iplocator-vpn-root`: the VPN helper.
 - `bundle-openconnect.sh`: puts openconnect and its libraries into the app.
