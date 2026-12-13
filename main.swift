@@ -1779,6 +1779,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             dkLogLine("auto-reconnect: \(was == .connected ? "the VPN dropped; " : "")try \(attempt) of \(maxReconnectAttempts) in \(Int(after)) s")
             dkRetryTimer?.invalidate()
             dkRetryTimer = Timer.scheduledTimer(withTimeInterval: after, repeats: false) { [weak self] _ in self?.dkAutoConnect() }
+            // IP Guard is blocking: apply its rules again now, so a sign-in page the last try could not
+            // reach (and has just been added) is open for the next one.
+            if blocked { Task { @MainActor in await self.setBlocked(true) } }
         }
     }
 
@@ -2203,8 +2206,13 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--vpn-sso" {
     var failure: String?
     Task {
         do { try await signIn.run(ssoURL: ssoURL) } catch { failure = (error as? ADFSError)?.description ?? "\(error.localizedDescription)" }
-        // IP Guard keeps this sign-in page reachable while it blocks, so the VPN can sign in again.
-        if let host = signIn.signInHost { UserDefaults.standard.set(host, forKey: "vpnSignInHost") }
+        // IP Guard keeps the sign-in page reachable while it blocks, so the VPN can sign in again: the page
+        // seen, or the one it could not reach (blocked), which is then opened for the next try.
+        let d = UserDefaults.standard
+        if let hosts = addSignInHost(d.string(forKey: "vpnSignInHost"), signIn.signInHost ?? signIn.unreachableHost,
+                                     server: d.string(forKey: "vpnServer") ?? "") {
+            d.set(hosts, forKey: "vpnSignInHost")
+        }
         done.signal()
     }
     done.wait()

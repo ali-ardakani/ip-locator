@@ -2,7 +2,7 @@ import Foundation
 
 /// A fake server: every request the sign-in makes is answered by `StubServer.handler`.
 final class StubServer: URLProtocol {
-    struct Reply { var status = 200; var headers: [String: String] = [:]; var body = "" }
+    struct Reply { var status = 200; var headers: [String: String] = [:]; var body = ""; var fail: URLError.Code? = nil }
     nonisolated(unsafe) static var handler: (URLRequest, String) -> Reply = { _, _ in Reply(status: 404) }
     nonisolated(unsafe) static var seen: [(URLRequest, String)] = []
 
@@ -19,6 +19,10 @@ final class StubServer: URLProtocol {
         let text = String(decoding: body, as: UTF8.self)
         StubServer.seen.append((request, text))
         let r = StubServer.handler(request, text)
+        if let code = r.fail {  // unreachable, as when IP Guard blocks the host
+            client?.urlProtocol(self, didFailWithError: URLError(code, userInfo: [NSURLErrorFailingURLErrorKey: request.url!]))
+            return
+        }
         let resp = HTTPURLResponse(url: request.url!, statusCode: r.status, httpVersion: "HTTP/1.1", headerFields: r.headers)!
         if (300..<400).contains(r.status), let loc = r.headers["Location"], let to = URL(string: loc, relativeTo: request.url) {
             var next = URLRequest(url: to.absoluteURL)
@@ -113,6 +117,7 @@ func runADFSTests() {
     }
 
     var lastSignInHost: String?
+    var lastUnreachableHost: String?
     func runSignIn() -> Error? {
         var sleeps = 0
         let signIn = ADFSSignIn(credentials: creds, session: stubConfig(), clock: { now }, sleep: { _ in sleeps += 1 })
@@ -122,14 +127,26 @@ func runADFSTests() {
         done.wait()
         lastSleeps = sleeps
         lastSignInHost = signIn.signInHost
+        lastUnreachableHost = signIn.unreachableHost
         return err
     }
     var lastSleeps = 0
+
+    // The VPN server sends the sign-in to an ADFS host that cannot be reached (IP Guard blocks it):
+    // the sign-in says which host, so IP Guard can open it for the next try.
+    StubServer.handler = { r, _ in
+        r.url?.host == "vpn.example" ? .init(status: 302, headers: ["Location": "https://sso.corp.test/adfs/ls/?SAMLRequest=x"])
+                                     : .init(fail: .cannotConnectToHost)
+    }
+    check(runSignIn() != nil, "an unreachable sign-in page fails")
+    checkEqual(lastUnreachableHost, "sso.corp.test", "and names the host it could not reach")
+    checkEqual(lastSignInHost, nil, "no login page was seen")
 
     _ = flow()
     let ok = runSignIn()
     check(ok == nil, "the whole flow signs in (\(ok.map { "\($0)" } ?? "ok"))")
     checkEqual(lastSignInHost, "vpn.example", "remembers the sign-in page's host (kept open by IP Guard)")
+    checkEqual(lastUnreachableHost, nil, "nothing was unreachable")
     let handoff = StubServer.seen.last?.0.url
     checkEqual(handoff?.host, "localhost", "token handed to openconnect on localhost")
     checkEqual(handoff?.port, 29786, "on openconnect's port")

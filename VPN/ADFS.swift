@@ -110,6 +110,8 @@ final class ADFSSignIn: NSObject, URLSessionTaskDelegate {
     private(set) var url = URL(string: "about:blank")!
     /// The host of the ADFS login page, once seen (IP Guard keeps it reachable for the next sign-in).
     private(set) var signInHost: String?
+    /// The host a request could not reach (blocked by IP Guard, say), so it can be opened for the next try.
+    private(set) var unreachableHost: String?
     private var html = ""
     private var forms: [String: HTMLForm] = [:]
 
@@ -164,7 +166,14 @@ final class ADFSSignIn: NSObject, URLSessionTaskDelegate {
             r.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             r.httpBody = Data(formEncode(form).utf8)
         }
-        let (data, response) = try await session.data(for: withCookies(r), delegate: self)
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await session.data(for: withCookies(r), delegate: self)
+        } catch {
+            // A redirect's target fails with its own URL; otherwise it is the page asked for.
+            unreachableHost = (error as? URLError)?.failingURL?.host ?? target.host
+            throw error
+        }
         store(response)
         url = response.url ?? target
         html = String(decoding: data, as: UTF8.self)

@@ -46,3 +46,13 @@ func signInFailureMessage(log: String, fallback: String) -> String {
     if let sso = lines.last(where: { $0.hasPrefix("vpn-sso: ") }) { return String(sso.dropFirst("vpn-sso: ".count)) }
     return lines.last(where: { !$0.isEmpty && !$0.hasPrefix("[") }) ?? fallback
 }
+
+/// Adds `host` to the space-separated sign-in hosts IP Guard keeps open: no duplicates (a host seen again
+/// moves to the end), never the VPN server itself (always open anyway), at most the last four.
+func addSignInHost(_ list: String?, _ host: String?, server: String) -> String? {
+    var hosts = (list ?? "").split(separator: " ").map(String.init)
+    guard let host, !host.isEmpty, host != serverHost(server) else { return list }
+    hosts.removeAll { $0 == host }
+    hosts.append(host)
+    return hosts.suffix(4).joined(separator: " ")
+}

@@ -17,6 +17,16 @@ func runVPNSetupTests() {
     checkEqual(vpnHostsToKeepOpen(server: "vpn.corp.ir:28015", signInHost: "sso.corp.com"), "vpn.corp.ir sso.corp.com", "server and sign-in host")
     checkEqual(vpnHostsToKeepOpen(server: "", signInHost: "sso.corp.com"), "sso.corp.com", "no server set")
     checkEqual(vpnHostsToKeepOpen(server: "", signInHost: nil), "", "nothing set up")
+    // Sign-in hosts IP Guard keeps open: a short list, never the VPN server itself (always open anyway).
+    let server = "vpn.corp.example:28015"
+    checkEqual(addSignInHost(nil, "sso.corp.com", server: server), "sso.corp.com", "first sign-in host")
+    checkEqual(addSignInHost("sso.corp.com", "vpn.corp.example", server: server), "sso.corp.com",
+               "an unreachable VPN server does not replace the sign-in host")
+    checkEqual(addSignInHost("sso.corp.com", "sso.corp.com", server: server), "sso.corp.com", "no duplicates")
+    checkEqual(addSignInHost("a.com b.com", "a.com", server: server), "b.com a.com", "seen again: moves to the end")
+    checkEqual(addSignInHost("a.com b.com c.com d.com", "e.com", server: server), "b.com c.com d.com e.com", "keeps the last four")
+    checkEqual(addSignInHost("sso.corp.com", nil, server: server), "sso.corp.com", "nothing new")
+    checkEqual(vpnHostsToKeepOpen(server: server, signInHost: "a.com b.com"), "vpn.corp.example a.com b.com", "all of them open")
     checkEqual(accountLabel(acc("Acme", "me@acme.com")), "Acme — me@acme.com", "label")
     checkEqual(accountLabel(acc("", "")), "(no name)", "label without names")
     checkEqual(formatCode("123456"), "123 456", "6-digit code shown in two halves")
