@@ -695,6 +695,61 @@ func iconButton(_ symbol: String, _ tip: String, _ target: AnyObject, _ action: 
     return b
 }
 
+/// An eye button for a password field: shows what is typed (in a plain field in its place) or hides it again.
+/// The secure field stays the one the rest of the code reads; typing in either keeps both the same.
+final class SecretReveal: NSObject, NSTextFieldDelegate {
+    let secure: NSSecureTextField
+    let plain = NSTextField()
+    let eye = NSButton()
+    let view = NSStackView()
+
+    init(_ secure: NSSecureTextField, width: CGFloat) {
+        self.secure = secure
+        super.init()
+        for f in [secure, plain] as [NSTextField] {
+            f.translatesAutoresizingMaskIntoConstraints = false
+            f.widthAnchor.constraint(equalToConstant: width).isActive = true
+            f.delegate = self
+        }
+        plain.isHidden = true
+        eye.isBordered = false
+        eye.bezelStyle = .regularSquare
+        eye.target = self
+        eye.action = #selector(toggle)
+        view.orientation = .horizontal
+        view.spacing = 6
+        for v in [secure, plain, eye] as [NSView] { view.addArrangedSubview(v) }
+        setShown(false)
+    }
+
+    var isEnabled: Bool {
+        get { secure.isEnabled }
+        set { secure.isEnabled = newValue; plain.isEnabled = newValue; eye.isEnabled = newValue }
+    }
+
+    @objc func toggle() { setShown(plain.isHidden) }
+
+    func setShown(_ on: Bool) {
+        if on { refresh() } else { secure.stringValue = plain.stringValue }
+        let wasEditing = (on ? secure : plain).currentEditor() != nil
+        plain.isHidden = !on
+        secure.isHidden = on
+        eye.image = NSImage(systemSymbolName: on ? "eye.slash" : "eye", accessibilityDescription: on ? "Hide" : "Show")
+        eye.toolTip = on ? "Hide" : "Show what you typed"
+        if wasEditing { view.window?.makeFirstResponder(on ? plain : secure) }
+    }
+
+    /// After code set the secure field's text or placeholder.
+    func refresh() {
+        plain.stringValue = secure.stringValue
+        plain.placeholderString = secure.placeholderString
+    }
+
+    func controlTextDidChange(_ n: Notification) {
+        if (n.object as? NSTextField) === plain { secure.stringValue = plain.stringValue } else { plain.stringValue = secure.stringValue }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabViewDelegate {
     var panel: NSPanel!
     let dot = NSView()
@@ -790,6 +845,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     let vpnTwoFactorBox = NSButton(checkboxWithTitle: "The server asks for a 6-digit code (2FA)", target: nil, action: nil)
     let vpnAutoBox = NSButton(checkboxWithTitle: "Reconnect by itself when the VPN drops", target: nil, action: nil)
     let vpnSecretField = NSSecureTextField()
+    lazy var passwordReveal = SecretReveal(vpnPasswordField, width: 270)
+    lazy var secretReveal = SecretReveal(vpnSecretField, width: 270)
     let vpnCodeLabel = NSTextField(labelWithString: "")
     let vpnStatus = NSTextField(wrappingLabelWithString: "")
     var vpnPendingSecret: OTPAccount?   // from a scan or an image, until Save
@@ -1397,7 +1454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     }
 
     func makeVPNGrid(_ label: (String) -> NSTextField) -> NSGridView {
-        for f in [vpnNameField, vpnServerField, vpnUserField, vpnPasswordField, vpnSecretField] as [NSTextField] {
+        for f in [vpnNameField, vpnServerField, vpnUserField] as [NSTextField] {
             f.translatesAutoresizingMaskIntoConstraints = false
             f.widthAnchor.constraint(equalToConstant: 300).isActive = true
         }
@@ -1426,9 +1483,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             [label("Name:"), vpnNameField],
             [label("Server:"), vpnServerField],
             [label("Username:"), vpnUserField],
-            [label("Password:"), vpnPasswordField],
+            [label("Password:"), passwordReveal.view],
             [label("2FA:"), vpnTwoFactorBox],
-            [label("2FA secret:"), vpnSecretField],
+            [label("2FA secret:"), secretReveal.view],
             [NSGridCell.emptyContentView, secretButtons],
             [label("Code now:"), vpnCodeLabel],
             [NSGridCell.emptyContentView, note],
@@ -1450,6 +1507,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     /// Fills the VPN tab. Saved password and secret are never shown, only that they are there.
     func vpnLoad() {
+        passwordReveal.setShown(false)
+        secretReveal.setShown(false)
         vpnNameField.stringValue = defaults.string(forKey: "vpnName") ?? ""
         vpnServerField.stringValue = vpnServer
         // The username is shown, so it is read (once); password and secret only say whether they are saved.
@@ -1466,6 +1525,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             : nil
         vpnSecretField.placeholderString = !DKKeychain.has(DKKeychain.totp) ? "Scan the QR code, or paste the secret" : "Saved (leave empty to keep)"
         vpnStatus.stringValue = ""
+        passwordReveal.refresh()
+        secretReveal.refresh()
         vpnTwoFactorChanged()
         vpnCodeTimer?.invalidate()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.vpnShowCode() }
@@ -1482,7 +1543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     @objc func vpnTwoFactorChanged() {
         let on = vpnTwoFactorBox.state == .on
-        vpnSecretField.isEnabled = on
+        secretReveal.isEnabled = on
         vpnCodeLabel.textColor = on ? .labelColor : .tertiaryLabelColor
         vpnShowCode()
     }
@@ -1524,6 +1585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         vpnPendingSecret = chosen
         vpnSecretField.stringValue = ""
         vpnSecretField.placeholderString = "From QR: \(accountLabel(chosen))"
+        secretReveal.refresh()
         vpnTwoFactorBox.state = .on
         vpnTwoFactorChanged()
         vpnSay("Secret read. Compare the code with your phone, then Save.", error: false)
@@ -2347,5 +2409,16 @@ appMenu.addItem(withTitle: "Hide IP Locator", action: #selector(NSApplication.hi
 appMenu.addItem(.separator())
 appMenu.addItem(withTitle: "Quit IP Locator", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 appMenuItem.submenu = appMenu
+let editMenuItem = NSMenuItem()
+mainMenu.addItem(editMenuItem)
+let editMenu = NSMenu(title: "Edit")
+editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+editMenu.addItem(.separator())
+editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+editMenuItem.submenu = editMenu
 app.mainMenu = mainMenu
 app.run()
