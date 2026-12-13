@@ -53,6 +53,73 @@ func fetchOwnIPOpen() async -> (ip: String, geo: Geo?)? {
     return nil
 }
 
+/// Where the network itself is: ip-api.com asked over Wi-Fi or Ethernet directly, around any VPN tunnel and
+/// the system proxy. IP Guard leaves ip-api.com open, so this works while it blocks, too.
+func fetchDirectGeo() async -> Geo? {
+    for type in [NWInterface.InterfaceType.wifi, .wiredEthernet] {
+        if let g = await directGeo(over: type) { return g }
+    }
+    return nil
+}
+
+private func directGeo(over type: NWInterface.InterfaceType) async -> Geo? {
+    let params = NWParameters.tcp
+    params.requiredInterfaceType = type
+    params.preferNoProxies = true
+    let conn = NWConnection(host: "ip-api.com", port: 80, using: params)
+    let q = DispatchQueue(label: "direct-geo")
+    return await withCheckedContinuation { (cont: CheckedContinuation<Geo?, Never>) in
+        var done = false
+        var got = Data()
+        func finish(_ g: Geo?) {
+            guard !done else { return }
+            done = true
+            conn.cancel()
+            cont.resume(returning: g)
+        }
+        func receive() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, complete, error in
+                if let data { got.append(data) }
+                if complete || error != nil {
+                    guard let j = ipAPIFields(httpResponse: got), let ip = j["query"] as? String,
+                          let code = j["countryCode"] as? String else { finish(nil); return }
+                    finish(Geo(ip: ip, countryCode: code, country: j["country"] as? String ?? countryName(code),
+                               city: j["city"] as? String ?? "", isp: j["isp"] as? String ?? ""))
+                } else {
+                    receive()
+                }
+            }
+        }
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let req = "GET /json/?fields=status,query,countryCode,country,city,isp HTTP/1.1\r\nHost: ip-api.com\r\n"
+                    + "User-Agent: IPLocator\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(req.utf8), completion: .contentProcessed { _ in })
+                receive()
+            case .failed, .waiting, .cancelled: finish(nil)  // waiting: no interface of this type
+            default: break
+            }
+        }
+        q.asyncAfter(deadline: .now() + 5) { finish(nil) }
+        conn.start(queue: q)
+    }
+}
+
+/// `netstat -rn -f inet`, for the addresses a VPN sends around its tunnel.
+func routeTable() -> String {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
+    p.arguments = ["-rn", "-f", "inet"]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return "" }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return String(decoding: data, as: UTF8.self)
+}
+
 func fetchPublicIP() async -> String? {
     for u in ["https://api.ipify.org", "https://icanhazip.com", "https://ifconfig.me/ip"] {
         if let d = await fetchData(u, timeout: 5),
@@ -748,6 +815,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     var lastApplied = Date.distantPast
     var netGen = 0  // counts network changes, to drop answers about a network that is already gone
     var lastSignature = ""
+    /// Iranian network with a VPN up: the block stays on and only VPN traffic gets out.
+    var vpnOnly = false
+    /// The country of the network itself (without VPN or proxy): per network, kept across launches.
+    var directKey = ""
+    var directCountry: String?
+    var directCheckedAt = Date.distantPast
+    var directCountries: [String: String] {
+        get { defaults.dictionary(forKey: "directCountries") as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: "directCountries") }
+    }
     var sawFirstPath = false
     var learnTick = 0
     /// Servers the VPN client was seen talking to: kept reachable while blocked.
@@ -1813,13 +1890,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     /// change, red while it is blocking (the internet, or the chosen apps).
     /// Grey off, green on and watching, yellow paused for a network change, red blocking.
     var guardColor: NSColor {
-        holding ? .systemYellow : blocked || appsBlocked ? .systemRed : blockInIran ? .systemGreen : .systemGray
+        holding ? .systemYellow : (blocked && !vpnOnly) || appsBlocked ? .systemRed : blockInIran ? .systemGreen : .systemGray
     }
 
     func renderGuard() {
         let what = blockMode == "all" ? "the internet is blocked" : "the chosen apps are closed"
         let c = guardColor
         let tip = holding ? "Network changed: the internet is paused until the new IP is known."
+            : vpnOnly ? "Iranian network: only VPN traffic gets out, so a VPN that drops cannot leak. Click to turn off (Touch ID)."
             : blocked || appsBlocked ? "Your IP is in Iran: \(what). Click to turn off (Touch ID)."
             : blockInIran ? "On: \(what) whenever your IP is in Iran. Click to turn off (Touch ID)."
             : "Off: click so that \(what) whenever your IP is in Iran (Touch ID). Choose in Settings."
@@ -1944,14 +2022,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             _ = await previous?.value
             guard on else { return (runHelper(["unblock"]).ok, [], []) }
             let now = vpnServerAddresses()
-            let addrs = resolveWithCache(allow) + now
+            let addrs = resolveWithCache(allow) + now + vpnExcludedHosts(routes: routeTable())
             return (runHelper(["block"] + addrs).ok, now, addrs)
         }
         helperChain = Task { await job.value.0 }
         let (ok, seen, addrs) = await job.value
         glog(on ? "block ok=\(ok) open=\(addrs)" : "unblock ok=\(ok)")
         remember(seen)
-        if ok { blocked = on; needsReapply = false; lastApplied = Date() }
+        if ok { blocked = on; needsReapply = false; lastApplied = Date(); if !on { vpnOnly = false } }
         render()
         return ok
     }
@@ -1962,6 +2040,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         glog("network changed: \(networkSignature())")
         lastSignature = networkSignature()
         netGen += 1
+        vpnOnly = false  // decided again by the next check
         needsReapply = true  // new interfaces must be covered by the block
         guard blockInIran else { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refresh(force: true) }; return }
         if !blocked { holding = true }
@@ -2101,6 +2180,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             if gen != netGen { retrySoon(); return }
             let place = g.city.isEmpty ? g.country : "\(g.country) · \(g.city)"
             let isp = g.isp.isEmpty ? "" : " · \(g.isp)"
+            // The network itself: known from this check when nothing tunnels, otherwise asked directly
+            // (on a new network, then every 5 minutes), and remembered per network.
+            let phys = physicalNetworkKey(networkSignature())
+            if phys != directKey { directKey = phys; directCountry = directCountries[phys]; directCheckedAt = .distantPast }
+            if tunnel == "Direct" {
+                directCountry = g.countryCode
+                directCheckedAt = Date()
+            } else if blockInIran && blockMode == "all" && Date().timeIntervalSince(directCheckedAt) > 300 {
+                directCheckedAt = Date()
+                if let d = await fetchDirectGeo() {
+                    directCountry = d.countryCode
+                    glog("direct check: \(d.ip) \(d.countryCode)")
+                }
+            }
+            if let c = directCountry, !phys.isEmpty, directCountries[phys] != c { directCountries[phys] = c }
+            let action = blockInIran ? guardAction(mode: blockMode, exitCountry: g.countryCode, directCountry: directCountry) : .open
+            if action == .vpnOnly {
+                holding = false
+                vpnOnly = true
+                if !blocked || needsReapply || Date().timeIntervalSince(lastApplied) > 30 {
+                    guard await setBlocked(true) else {
+                        show(.systemRed, flag: flag(g.countryCode), title: "Could not block the internet",
+                             sub: "\(g.ip) · turn the shield off and on again")
+                        return
+                    }
+                    vpnOnly = true
+                }
+                if appsBlocked { setAppsBlocked(false) }
+                show(.systemGreen, flag: flag(g.countryCode), title: place, sub: "\(g.ip)\(isp) · only \(tunnel) traffic")
+                return
+            }
+            vpnOnly = false
             if blockInIran && blockMode == "apps" && g.countryCode.uppercased() == "IR" {
                 // Close the apps first, then let the rest of the Mac back online.
                 if appsBlocked { quitBlockedApps() } else { setAppsBlocked(true) }

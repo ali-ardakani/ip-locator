@@ -30,6 +30,7 @@ let suites: [(String, () -> Void)] = [
     ("Speed", runSpeedTests),
     ("VPNSupport", runVPNSupportTests),
     ("Reconnect", runReconnectTests),
+    ("Guard", runGuardTests),
 ]
 for (name, run) in suites {
     let before = failures

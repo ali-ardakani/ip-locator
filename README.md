@@ -70,6 +70,8 @@ Click **IP Guard** (Touch ID turns it on and off). While it is on and your publi
 - **Block the whole internet** (the default): the macOS firewall (`pf`) stops all outgoing traffic, so no app reaches the internet from an Iranian IP. When your IP is outside Iran again, traffic flows again by itself.
 - **Close the chosen apps**: the apps you tick in Settings → IP Guard are closed at once (unsaved work in them is lost) and closed again if opened; they reopen by themselves when your IP is outside Iran again. Everything else stays online.
 
+**On an Iranian network the block stays on, even while your VPN works** (whole-internet mode). The app checks where the network itself is, around any VPN or proxy (it asks ip-api.com over Wi-Fi or Ethernet directly, on a new network and then every 5 minutes). If that is Iran, only VPN traffic gets out: tunnels, VPN and proxy servers, your local network, and the addresses your VPN itself sends around its tunnel. Anything else leaving directly is blocked, so a VPN that drops, or a connection an app opened before the tunnel came up, cannot leak your Iranian IP. The window then says "only VPN traffic". Apps that ignore the system proxy have no internet while you use a proxy-mode VPN client (they would otherwise go out with your Iranian IP); in TUN mode everything works.
+
 The button is grey when off, green when on and watching, yellow while paused for a network change, red while it is blocking. While it is on, its shield also shows in the menu bar.
 
 - **Every network change pauses the internet** (Wi-Fi switch, VPN or its proxy on or off) until the new IP is known, usually 1–2 seconds, so nothing slips out in between.
@@ -131,7 +133,7 @@ sudo rm -rf /Library/PrivilegedHelperTools/iplocator-vpn /Library/PrivilegedHelp
 - `iplocator-vpn-root`: the VPN helper.
 - `bundle-openconnect.sh`: puts openconnect and its libraries into the app.
 - `build.sh`: builds the app, its icon, the optional login item and the release files.
-- `tests/`: `run.sh` (unit tests), `check-bundle.sh`, `check-helper.sh`, `check-sso-fail.sh`.
+- `tests/`: `run.sh` (unit tests), `check-bundle.sh`, `check-helper.sh`, `check-sso-fail.sh`, and `vpn-drop-test.sh`: cuts the connected VPN the way a server does, times the automatic reconnect and counts any request that got out without the tunnel.
 
 ## License
 
