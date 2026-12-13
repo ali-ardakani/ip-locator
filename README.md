@@ -17,7 +17,7 @@ A small macOS app that keeps your Mac from going online with an Iranian IP (**Gu
 - Minimize it to the Dock (`–`), or move it to the menu bar (⋯ → **Move to Menu Bar**). The menu bar icon's menu shows the same details plus live download and upload speed.
 - **Guard**: while your IP is in Iran, block the whole internet or close the apps you choose (see below).
 - **VPN**: Cisco AnyConnect servers, with Microsoft ADFS sign-in and 2FA codes filled in for you (see below).
-- Settings (`⌘,`): how the app opens, whether the menu bar icon is always there, and light, dark or system appearance.
+- Settings (`⌘,`): how the app opens, whether it shows in the Dock (off: menu bar only), whether the menu bar icon is always there, and light, dark or system appearance.
 
 ## Install
 
@@ -48,7 +48,7 @@ tests/run.sh          # unit tests
 
 | Action | How |
 | --- | --- |
-| Menu: refresh, copy IP, VPN, Guard, settings, quit | ⋯ on the window, right-click the window, or click the menu bar icon |
+| Menu: refresh, copy IP, copy local IP, VPN, Guard, settings, quit | ⋯ on the window, right-click the window, or click the menu bar icon |
 | Minimize to the Dock | `–` on the window |
 | Move to the menu bar / bring the window back | ⋯ → **Move to Menu Bar** / **Show Window**, or click the Dock icon |
 | Guard on / off | The **Guard** button (Touch ID) |
@@ -74,7 +74,7 @@ Click **Guard** (Touch ID turns it on and off). While it is on and your public I
 
 **On an Iranian network the block stays on, even while your VPN works** (whole-internet mode). The app checks where the network itself is, around any VPN or proxy (it asks ip-api.com over Wi-Fi or Ethernet directly, on a new network and then every 5 minutes). If that is Iran, only VPN traffic gets out: tunnels, VPN and proxy servers, your local network, and the addresses your VPN itself sends around its tunnel. Anything else leaving directly is blocked, so a VPN that drops, or a connection an app opened before the tunnel came up, cannot leak your Iranian IP. The window then says "only VPN traffic". Apps that ignore the system proxy have no internet while you use a proxy-mode VPN client (they would otherwise go out with your Iranian IP); in TUN mode everything works.
 
-The button is grey when off, green when on and watching, yellow while paused for a network change, red while it is blocking. While it is on, its shield also shows in the menu bar.
+The button shows a shield: an outline when off, blue with ✓ while it protects, yellow while paused for a network change, red with ✗ while it is blocking. While it is on, the same shield shows in the menu bar. (Green is only ever the VPN's "connected".)
 
 - **Every network change pauses the internet** (Wi-Fi switch, VPN or its proxy on or off) until the new IP is known, usually 1–2 seconds, so nothing slips out in between.
 - **What stays open while blocked**: VPN tunnels, your local network (router, printers, AirDrop), DNS and DHCP, a few IP lookup services (so the app sees when your IP leaves Iran), and your VPN servers. The servers your VPN client is connected to (V2Ray/Xray, sing-box, Clash/mihomo, Hysteria, OpenVPN, WireGuard and similar) are learned by themselves; add more under ⋯ → **VPN Servers to Keep Open…**. The VPN from Settings and its sign-in pages stay open too, so it can reconnect while blocked: a sign-in page the VPN sends you to is opened as soon as a sign-in tries to reach it.

@@ -54,3 +54,13 @@ func ipAPIFields(httpResponse data: Data) -> [String: Any]? {
           (j["status"] as? String) == "success" else { return nil }
     return j
 }
+
+/// The Mac's own IPv4 address on the local network (Wi-Fi or Ethernet, en0 first), from a networkSignature():
+/// never a VPN tunnel's address, nor a self-assigned 169.254.x.x one.
+func localIPv4(signature: String) -> String? {
+    let entries = physicalNetworkKey(signature).split(separator: ";").compactMap { part -> (String, String)? in
+        let kv = part.split(separator: "=", maxSplits: 1).map(String.init)
+        return kv.count == 2 && !kv[1].hasPrefix("169.254.") ? (kv[0], kv[1]) : nil
+    }
+    return (entries.first { $0.0 == "en0" } ?? entries.first)?.1
+}

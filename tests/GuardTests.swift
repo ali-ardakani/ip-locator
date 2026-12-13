@@ -49,4 +49,10 @@ func runGuardTests() {
     check(ipAPIFields(httpResponse: Data(failed.utf8)) == nil, "a failed lookup is no answer")
     check(ipAPIFields(httpResponse: Data("HTTP/1.1 429 Too Many Requests\r\n\r\n{}".utf8)) == nil, "rate limited")
     check(ipAPIFields(httpResponse: Data("garbage".utf8)) == nil, "not HTTP")
+
+    // The Mac's own address on the local network, for "Copy Local IP".
+    checkEqual(localIPv4(signature: "HTTPEnable=0;en0=192.168.1.4;utun4=10.8.0.2"), "192.168.1.4", "Wi-Fi, not the VPN tunnel")
+    checkEqual(localIPv4(signature: "en0=169.254.10.2;en5=10.0.0.7"), "10.0.0.7", "skips a self-assigned address")
+    checkEqual(localIPv4(signature: "en5=10.0.0.7;en0=192.168.1.4"), "192.168.1.4", "Wi-Fi (en0) first")
+    checkEqual(localIPv4(signature: "utun4=10.8.0.2"), nil, "no local network")
 }

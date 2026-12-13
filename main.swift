@@ -825,6 +825,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         set { defaults.set(newValue, forKey: "startMode") }
     }
     /// Settings: keep the menu bar icon also while the window is open.
+    /// Settings → General: off shows the app only in the menu bar (no Dock icon).
+    var showInDock: Bool {
+        get { defaults.object(forKey: "showInDock") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "showInDock") }
+    }
     var alwaysShowIcon: Bool {
         get { defaults.bool(forKey: "alwaysShowIcon") }
         set { defaults.set(newValue, forKey: "alwaysShowIcon") }
@@ -975,7 +980,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     }
 
     /// Minimize to the Dock, like any window (click the app or the window in the Dock to bring it back).
-    @objc func minimizeToDock() { panel.miniaturize(nil) }
+    /// To the Dock, or to the menu bar when the app has no Dock icon.
+    @objc func minimizeToDock() { showInDock ? panel.miniaturize(nil) : toMenuBar() }
 
     /// Brings the window back from the Dock or from the menu bar.
     @objc func showWindow() {
@@ -1203,7 +1209,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             : menu.addItem(withTitle: "Move to Menu Bar", action: #selector(toMenuBar), keyEquivalent: "")
         show.target = self
         show.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+        let local = localIPv4(signature: networkSignature())
         for (t, a) in [("Refresh", #selector(menuRefresh)), ("Copy IP", #selector(copyIP)),
+                       (local.map { "Copy Local IP (\($0))" } ?? "Copy Local IP", #selector(copyLocalIP)),
                        ("Settings…", #selector(openSettings))] {
             menu.addItem(withTitle: t, action: a, keyEquivalent: "").target = self
         }
@@ -1253,7 +1261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     /// The menu bar icon is there in menu bar mode, with "always show the icon", and while IP Guard is on.
     func syncStatusItem() {
-        if inMenuBar || alwaysShowIcon || blockInIran {
+        if inMenuBar || alwaysShowIcon || blockInIran || !showInDock {
             if statusItem == nil {
                 // Any click on the icon opens the menu; "Show Window" in it brings the window back.
                 let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1345,6 +1353,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                                 target: self, action: #selector(alwaysIconChanged(_:)))
             icon.state = alwaysShowIcon ? .on : .off
 
+            let dock = NSButton(checkboxWithTitle: "Show in the Dock (off: only the menu bar icon)",
+                                target: self, action: #selector(showInDockChanged(_:)))
+            dock.state = showInDock ? .on : .off
+
             let look = NSSegmentedControl(labels: ["System", "Light", "Dark"], trackingMode: .selectOne,
                                           target: self, action: #selector(themeChanged(_:)))
             look.selectedSegment = themes.firstIndex(of: theme) ?? 2
@@ -1391,6 +1403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             }
             let general = makeGrid([
                 [label("Open at launch:"), start],
+                [label("Dock:"), dock],
                 [label("Menu bar:"), icon],
                 [label("Appearance:"), look],
             ])
@@ -1665,9 +1678,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     @objc func startModeChanged(_ s: NSPopUpButton) { startMode = startModes[max(0, s.indexOfSelectedItem)] }
     @objc func alwaysIconChanged(_ b: NSButton) { alwaysShowIcon = b.state == .on; applyMode() }
+
+    @objc func showInDockChanged(_ b: NSButton) {
+        showInDock = b.state == .on
+        applyMode()  // without a Dock icon the menu bar icon is always there
+        NSApp.setActivationPolicy(showInDock ? .regular : .accessory)
+        // Switching hides the app's windows for a moment: bring Settings back.
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            self.settingsWindow?.makeKeyAndOrderFront(nil)
+        }
+    }
     @objc func themeChanged(_ c: NSSegmentedControl) { theme = themes[max(0, c.selectedSegment)]; applyTheme() }
 
     @objc func menuRefresh() { refresh(force: true) }
+    @objc func copyLocalIP() {
+        guard let ip = localIPv4(signature: networkSignature()) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(ip, forType: .string)
+    }
+
     @objc func copyIP() {
         guard let ip = lastIP else { return }
         NSPasteboard.general.clearContents()
@@ -1952,7 +1982,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     /// change, red while it is blocking (the internet, or the chosen apps).
     /// Grey off, green on and watching, yellow paused for a network change, red blocking.
     var guardColor: NSColor {
-        holding ? .systemYellow : (blocked && !vpnOnly) || appsBlocked ? .systemRed : blockInIran ? .systemGreen : .systemGray
+        holding ? .systemYellow : (blocked && !vpnOnly) || appsBlocked ? .systemRed : blockInIran ? .systemBlue : .systemGray
+    }
+
+    /// The shield: ✓ inside while it protects, ✗ while it blocks, plain while paused, an outline when off.
+    var guardSymbol: String {
+        holding ? "shield.fill" : (blocked && !vpnOnly) || appsBlocked ? "xmark.shield.fill"
+            : blockInIran ? "checkmark.shield.fill" : "shield"
+    }
+
+    /// The shield as an image in its color, with the ✓ or ✗ in white.
+    func guardShield(pointSize: CGFloat) -> NSImage? {
+        let colors: [NSColor] = guardSymbol.contains("mark") ? [.white, guardColor] : [guardColor]
+        return NSImage(systemSymbolName: guardSymbol, accessibilityDescription: "Guard")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pointSize, weight: .bold)
+                .applying(NSImage.SymbolConfiguration(paletteColors: colors)))
     }
 
     func renderGuard() {
@@ -1964,12 +2008,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             : blockInIran ? "On: \(what) whenever your IP is in Iran. Click to turn off (Touch ID)."
             : "Off: click so that \(what) whenever your IP is in Iran (Touch ID). Choose in Settings."
         let t = NSMutableAttributedString(string: "  ")
-        if let img = NSImage(systemSymbolName: blockInIran ? "shield.fill" : "shield", accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .bold)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [c]))) {
+        if let img = guardShield(pointSize: 12) {
             let a = NSTextAttachment()
             a.image = img
-            a.bounds = NSRect(x: 0, y: -1.5, width: img.size.width, height: img.size.height)
+            a.bounds = NSRect(x: 0, y: -2, width: img.size.width, height: img.size.height)
             t.append(NSAttributedString(attachment: a))
         }
         t.append(NSAttributedString(string: " Guard  ", attributes: [
@@ -1979,7 +2021,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         guardButton.toolTip = tip
         let on = blocked || appsBlocked || holding
         guardButton.layer?.backgroundColor = cg(on ? c.withAlphaComponent(0.28)
-                                                : blockInIran ? NSColor.systemGreen.withAlphaComponent(0.25) : chipColor)
+                                                : blockInIran ? NSColor.systemBlue.withAlphaComponent(0.25) : chipColor)
     }
 
     func renderDK() {
@@ -2318,9 +2360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             let str = NSMutableAttributedString()
             // While IP Guard is on, its shield takes the dot's place, in its color:
             // green watching, yellow paused, red blocking.
-            if blockInIran, let img = NSImage(systemSymbolName: "shield.fill", accessibilityDescription: "Guard")?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .bold)
-                    .applying(NSImage.SymbolConfiguration(paletteColors: [guardColor]))) {
+            if blockInIran, let img = guardShield(pointSize: 12) {
                 let a = NSTextAttachment()
                 a.image = img
                 a.bounds = NSRect(x: 0, y: -1.5, width: img.size.width, height: img.size.height)
@@ -2399,7 +2439,7 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--vpn-sso" {
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.regular)  // shows in the Dock; clicking the Dock icon brings the window back
+app.setActivationPolicy(UserDefaults.standard.object(forKey: "showInDock") as? Bool ?? true ? .regular : .accessory)  // shows in the Dock; clicking the Dock icon brings the window back
 
 // App menu (top of the screen while IP Guard is active): Hide and Quit with their usual shortcuts.
 let mainMenu = NSMenu()
