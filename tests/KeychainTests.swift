@@ -37,7 +37,7 @@ func runKeychainTests() {
     checkEqual(runTool(DKKeychain.reader, ["read", service]).status, 64, "unknown command")
     checkEqual(runTool(DKKeychain.reader, []).status, 64, "no command")
 
-    // The shipped reader answers only IP Locator itself: run from the tests it refuses, and says nothing.
+    // The shipped reader answers only IP Guard itself: run from the tests it refuses, and says nothing.
     let shipped = runTool(shippedKeychainReader, ["get", "iplocator-vpn-password"])
     checkEqual(shipped.status, 77, "the shipped reader refuses other programs")
     checkEqual(shipped.out, "", "and prints nothing")

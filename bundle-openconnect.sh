@@ -92,7 +92,7 @@ install -m 644 /opt/homebrew/etc/ca-certificates/cert.pem "$DEST/cert.pem"
 cat > "$DEST/vpn-sso" <<'SH'
 #!/bin/sh
 # openconnect's "browser" for ADFS sign-in: the app itself, in command-line mode.
-exec "$(cd "$(dirname "$0")/../../MacOS" && pwd)/IPLocator" --vpn-sso "$1"
+exec "$(cd "$(dirname "$0")/../../MacOS" && pwd)/IPGuard" --vpn-sso "$1"
 SH
 chmod 755 "$DEST/vpn-sso"
 # The fingerprint the app compares with the installed root copy: checksums of every file that copy runs,

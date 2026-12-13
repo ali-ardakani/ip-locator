@@ -23,7 +23,7 @@ final class QRCameraScanner: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                 DispatchQueue.main.async { ok ? self.open(onError) : onError("Camera access was not allowed.") }
             }
         default:
-            onError("Camera access is off for IP Locator. Turn it on in System Settings → Privacy & Security → Camera.")
+            onError("Camera access is off for IP Guard. Turn it on in System Settings → Privacy & Security → Camera.")
         }
     }
 

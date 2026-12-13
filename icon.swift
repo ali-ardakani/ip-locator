@@ -1,4 +1,4 @@
-// Draws the IP Locator app icon to a 1024x1024 PNG: swift icon.swift out.png
+// Draws the IP Guard app icon to a 1024x1024 PNG: swift icon.swift out.png
 import Cocoa
 
 let size: CGFloat = 1024
@@ -70,40 +70,43 @@ let ts = text.size()
 let textOrigin = NSPoint(x: 512 - ts.width / 2 - 30, y: 400 - ts.height / 2)
 text.draw(at: textOrigin)
 
-// Location pin hanging off the top-right of the "P".
-func pin(at tip: NSPoint, width w: CGFloat) -> NSBezierPath {
-    let rad = w / 2
-    let c = NSPoint(x: tip.x, y: tip.y + w * 1.05)
-    let p = NSBezierPath()
-    let a: CGFloat = 35 // where the sides leave the circle, degrees below horizontal
-    p.move(to: tip)
-    p.appendArc(withCenter: c, radius: rad, startAngle: -90 + (90 - a), endAngle: 270 - (90 - a))
-    p.close()
-    return p
-}
-let tip = NSPoint(x: textOrigin.x + ts.width + 35, y: 560)
-let pinW: CGFloat = 210
-let pinPath = pin(at: tip, width: pinW)
-
-// Small ground ring under the pin tip.
-rgb(0xFFFFFF, 0.55).setStroke()
-let ring = NSBezierPath(ovalIn: NSRect(x: tip.x - 55, y: tip.y - 16, width: 110, height: 32))
-ring.lineWidth = 8
-ring.stroke()
-
+// A shield with a check mark, off the top-right of the "P".
+let sw: CGFloat = 250, sh: CGFloat = 290
+let sx = textOrigin.x + ts.width + 35 - sw / 2, sy: CGFloat = 470
+let shield = NSBezierPath()
+shield.move(to: NSPoint(x: sx + sw / 2, y: sy))                                       // bottom point
+shield.curve(to: NSPoint(x: sx, y: sy + sh * 0.72),
+             controlPoint1: NSPoint(x: sx + sw * 0.18, y: sy + sh * 0.12), controlPoint2: NSPoint(x: sx, y: sy + sh * 0.40))
+shield.line(to: NSPoint(x: sx, y: sy + sh * 0.86))
+shield.curve(to: NSPoint(x: sx + sw / 2, y: sy + sh),
+             controlPoint1: NSPoint(x: sx + sw * 0.20, y: sy + sh * 0.88), controlPoint2: NSPoint(x: sx + sw * 0.38, y: sy + sh * 0.94))
+shield.curve(to: NSPoint(x: sx + sw, y: sy + sh * 0.86),
+             controlPoint1: NSPoint(x: sx + sw * 0.62, y: sy + sh * 0.94), controlPoint2: NSPoint(x: sx + sw * 0.80, y: sy + sh * 0.88))
+shield.line(to: NSPoint(x: sx + sw, y: sy + sh * 0.72))
+shield.curve(to: NSPoint(x: sx + sw / 2, y: sy),
+             controlPoint1: NSPoint(x: sx + sw, y: sy + sh * 0.40), controlPoint2: NSPoint(x: sx + sw * 0.82, y: sy + sh * 0.12))
+shield.close()
 ctx.saveGState()
 ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 22, color: NSColor.black.withAlphaComponent(0.4).cgColor)
-rgb(0xF43F5E).setFill()
-pinPath.fill()
+rgb(0x059669).setFill()
+shield.fill()
 ctx.restoreGState()
 ctx.saveGState()
-pinPath.addClip()
-NSGradient(colors: [rgb(0xFB7185), rgb(0xE11D48)])!.draw(in: pinPath.bounds, angle: -90)
+shield.addClip()
+NSGradient(colors: [rgb(0x34D399), rgb(0x047857)])!.draw(in: shield.bounds, angle: -90)
 ctx.restoreGState()
-let hole: CGFloat = pinW * 0.36
-let holeC = NSPoint(x: tip.x, y: tip.y + pinW * 1.05)
-NSColor.white.setFill()
-NSBezierPath(ovalIn: NSRect(x: holeC.x - hole / 2, y: holeC.y - hole / 2, width: hole, height: hole)).fill()
+rgb(0xFFFFFF, 0.9).setStroke()
+shield.lineWidth = 10
+shield.stroke()
+let check = NSBezierPath()
+check.move(to: NSPoint(x: sx + sw * 0.28, y: sy + sh * 0.52))
+check.line(to: NSPoint(x: sx + sw * 0.45, y: sy + sh * 0.36))
+check.line(to: NSPoint(x: sx + sw * 0.74, y: sy + sh * 0.68))
+check.lineWidth = 30
+check.lineCapStyle = .round
+check.lineJoinStyle = .round
+NSColor.white.setStroke()
+check.stroke()
 
 NSGraphicsContext.restoreGraphicsState()
 try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))

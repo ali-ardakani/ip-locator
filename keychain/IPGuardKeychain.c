@@ -1,13 +1,13 @@
-// IPLocatorKeychain: reads and writes IP Locator's VPN items in the login Keychain.
+// IPGuardKeychain: reads and writes IP Guard's VPN items in the login Keychain.
 //
 // macOS remembers "Always Allow" per program. The app changes with every update, so it would be
 // asked again each time; this small program does not change (keychain/build.sh builds it once and
-// the binary is kept in the repo), so the answer stays. It serves only IP Locator: the program that
-// runs it must be IP Locator's own binary in /Applications or ~/Applications.
+// the binary is kept in the repo), so the answer stays. It serves only IP Guard: the program that
+// runs it must be IP Guard's own binary in /Applications or ~/Applications.
 //
-//   IPLocatorKeychain get <service>      prints the value          exit 0, 1 if there is none
-//   IPLocatorKeychain set <service>      stores stdin as the value exit 0
-//   IPLocatorKeychain delete <service>                             exit 0
+//   IPGuardKeychain get <service>      prints the value          exit 0, 1 if there is none
+//   IPGuardKeychain set <service>      stores stdin as the value exit 0
+//   IPGuardKeychain delete <service>                             exit 0
 // Exit 2: Keychain error (also when the user denies it), 64: usage, 77: not allowed.
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
@@ -18,7 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static const char *me = "IPLocatorKeychain";
+static const char *me = "IPGuardKeychain";
 
 static int allowed_service(const char *s) {
 #ifdef IPL_TEST
@@ -34,12 +34,12 @@ static int allowed_caller(void) {
 #else
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (proc_pidpath(getppid(), path, sizeof path) <= 0) return 0;
-    if (strcmp(path, "/Applications/IP Locator.app/Contents/MacOS/IPLocator") == 0) return 1;
+    if (strcmp(path, "/Applications/IP Guard.app/Contents/MacOS/IPGuard") == 0) return 1;
     // The home folder from the user database, not $HOME, which the caller sets.
     struct passwd *pw = getpwuid(getuid());
     if (!pw || !pw->pw_dir) return 0;
     char mine[PATH_MAX];
-    snprintf(mine, sizeof mine, "%s/Applications/IP Locator.app/Contents/MacOS/IPLocator", pw->pw_dir);
+    snprintf(mine, sizeof mine, "%s/Applications/IP Guard.app/Contents/MacOS/IPGuard", pw->pw_dir);
     return strcmp(path, mine) == 0;
 #endif
 }
@@ -108,8 +108,8 @@ static int del(const char *service) {
 
 int main(int argc, char **argv) {
     if (argc != 3) { fprintf(stderr, "usage: %s get|set|delete <service>\n", me); return 64; }
-    if (!allowed_caller()) { fprintf(stderr, "%s: only IP Locator may use this\n", me); return 77; }
-    if (!allowed_service(argv[2])) { fprintf(stderr, "%s: not one of IP Locator's items: %s\n", me, argv[2]); return 77; }
+    if (!allowed_caller()) { fprintf(stderr, "%s: only IP Guard may use this\n", me); return 77; }
+    if (!allowed_service(argv[2])) { fprintf(stderr, "%s: not one of IP Guard's items: %s\n", me, argv[2]); return 77; }
     if (strcmp(argv[1], "get") == 0) return get(argv[2]);
     if (strcmp(argv[1], "set") == 0) return set(argv[2]);
     if (strcmp(argv[1], "delete") == 0) return del(argv[2]);

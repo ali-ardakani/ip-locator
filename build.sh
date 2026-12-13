@@ -1,13 +1,13 @@
 #!/bin/bash
-# Build "IP Locator.app" (universal: Apple Silicon + Intel).
+# Build "IP Guard.app" (universal: Apple Silicon + Intel). It was called IP Locator until 2026-12-13.
 #   ./build.sh           install into ~/Applications and open it
 #   ./build.sh --login   same, and start it at login
-#   ./build.sh --dist    only make dist/IP-Locator-<version>.dmg and .zip for a GitHub release
+#   ./build.sh --dist    only make dist/IP-Guard-<version>.dmg and .zip for a GitHub release
 set -euo pipefail
 cd "$(dirname "$0")"
 
-NAME="IP Locator"
-VERSION="2.2.1"
+NAME="IP Guard"
+VERSION="2.3.0"
 FINAL="$HOME/Applications/$NAME.app"
 BUILD="$(mktemp -d)"
 # Assemble in a temp folder, then swap: overwriting a signed binary in place makes macOS kill it.
@@ -16,13 +16,13 @@ trap 'rm -rf "$BUILD"' EXIT
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 for arch in arm64 x86_64; do
-  swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift VPN/*.swift -o "$BUILD/IPLocator-$arch"
+  swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift VPN/*.swift -o "$BUILD/IPGuard-$arch"
 done
-lipo -create "$BUILD/IPLocator-arm64" "$BUILD/IPLocator-x86_64" -output "$APP/Contents/MacOS/IPLocator"
+lipo -create "$BUILD/IPGuard-arm64" "$BUILD/IPGuard-x86_64" -output "$APP/Contents/MacOS/IPGuard"
 # Keychain reader: the binary kept in the repo, never rebuilt here (see keychain/build.sh).
-[[ "$(shasum -a 256 keychain/IPLocatorKeychain.c | awk '{print $1}')" == "$(cat keychain/IPLocatorKeychain.c.sha256)" ]] || {
-  echo "build: keychain/IPLocatorKeychain.c changed; run keychain/build.sh (everyone is asked once more)" >&2; exit 1; }
-cp keychain/IPLocatorKeychain "$APP/Contents/MacOS/IPLocatorKeychain"
+[[ "$(shasum -a 256 keychain/IPGuardKeychain.c | awk '{print $1}')" == "$(cat keychain/IPGuardKeychain.c.sha256)" ]] || {
+  echo "build: keychain/IPGuardKeychain.c changed; run keychain/build.sh (everyone is asked once more)" >&2; exit 1; }
+cp keychain/IPGuardKeychain "$APP/Contents/MacOS/IPGuardKeychain"
 # Firewall helper for "Block Internet in Iran"; the app installs it as root on first use.
 install -m 755 firewall.sh "$APP/Contents/Resources/iplocator-firewall"
 # VPN: openconnect for Apple Silicon and macOS 15 with its libraries, and the root helper that runs its
@@ -48,8 +48,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>$NAME</string>
   <key>CFBundleDisplayName</key><string>$NAME</string>
-  <key>CFBundleIdentifier</key><string>local.iplocator</string>
-  <key>CFBundleExecutable</key><string>IPLocator</string>
+  <key>CFBundleIdentifier</key><string>local.ipguard</string>
+  <key>CFBundleExecutable</key><string>IPGuard</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
@@ -70,18 +70,18 @@ EOF
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 # Signing the app must leave the reader as it is, or macOS would ask for the Keychain again.
 cdhash() { codesign -dvvv "$1" 2>&1 | awk -F= '/^CDHash=/{print $2}'; }
-[[ "$(cdhash "$APP/Contents/MacOS/IPLocatorKeychain")" == "$(cdhash keychain/IPLocatorKeychain)" ]] || {
+[[ "$(cdhash "$APP/Contents/MacOS/IPGuardKeychain")" == "$(cdhash keychain/IPGuardKeychain)" ]] || {
   echo "build: the Keychain reader changed while signing the app" >&2; exit 1; }
 
 if [[ "${1:-}" == "--dist" || "${1:-}" == "--zip" ]]; then
   mkdir -p dist
-  ZIP="dist/IP-Locator-$VERSION.zip"
+  ZIP="dist/IP-Guard-$VERSION.zip"
   rm -f "$ZIP"
   ditto -c -k --keepParent "$APP" "$ZIP"  # ditto keeps the bundle's signature and attributes
   echo "Built $ZIP"
 
   # DMG: the app next to a shortcut to Applications, to drag it in.
-  DMG="dist/IP-Locator-$VERSION.dmg"
+  DMG="dist/IP-Guard-$VERSION.dmg"
   STAGE="$BUILD/dmg"
   mkdir -p "$STAGE"
   ditto "$APP" "$STAGE/$NAME.app"
@@ -100,22 +100,29 @@ touch "$APP"  # make Finder pick up the new icon
 echo "Built $APP"
 
 # Restart it (every running copy) so the new build is what runs.
-pkill -f "$NAME.app/Contents/MacOS/IPLocator" 2>/dev/null || true
-launchctl kickstart "gui/$(id -u)/local.iplocator" 2>/dev/null || open "$APP"
+pkill -f "$NAME.app/Contents/MacOS/IPGuard" 2>/dev/null || true
+# The build under its old name (settings move over on first launch).
+if [[ -d "$HOME/Applications/IP Locator.app" ]]; then
+  pkill -f "IP Locator.app/Contents/MacOS/IPLocator" 2>/dev/null || true
+  mv "$HOME/Applications/IP Locator.app" "$HOME/.Trash/IP Locator $(date +%H%M%S).app"
+  launchctl bootout "gui/$(id -u)/local.iplocator" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/local.iplocator.plist"
+fi
+launchctl kickstart "gui/$(id -u)/local.ipguard" 2>/dev/null || open "$APP"
 
 if [[ "${1:-}" == "--login" ]]; then
-  PLIST="$HOME/Library/LaunchAgents/local.iplocator.plist"
+  PLIST="$HOME/Library/LaunchAgents/local.ipguard.plist"
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>local.iplocator</string>
-  <key>ProgramArguments</key><array><string>$APP/Contents/MacOS/IPLocator</string></array>
+  <key>Label</key><string>local.ipguard</string>
+  <key>ProgramArguments</key><array><string>$APP/Contents/MacOS/IPGuard</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict></plist>
 EOF
-  launchctl bootout "gui/$(id -u)/local.iplocator" 2>/dev/null || true
+  launchctl bootout "gui/$(id -u)/local.ipguard" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "$PLIST"
   echo "Starts at login (LaunchAgent installed)"
 fi

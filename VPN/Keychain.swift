@@ -15,9 +15,9 @@ enum DKKeychain {
          kSecAttrAccount as String: NSUserName()]
     }
 
-    /// Reads and writes go through IPLocatorKeychain (keychain/), a small program that stays the same
+    /// Reads and writes go through IPGuardKeychain (keychain/), a small program that stays the same
     /// across app updates, so macOS's "Always Allow" for it lasts. Tests point this at a test build.
-    static var reader = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("IPLocatorKeychain").path
+    static var reader = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("IPGuardKeychain").path
 
     private static func runReader(_ args: [String], input: String? = nil) -> (status: Int32, out: Data) {
         let p = Process()

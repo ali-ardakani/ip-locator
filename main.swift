@@ -1,4 +1,4 @@
-// IP Locator: a small always-on-top window showing the public IP and its location.
+// IP Guard: keeps the Mac from going online with an Iranian IP, connects the VPN, and shows the public IP.
 import Cocoa
 import Network
 import LocalAuthentication
@@ -94,7 +94,7 @@ private func directGeo(over type: NWInterface.InterfaceType) async -> Geo? {
             switch state {
             case .ready:
                 let req = "GET /json/?fields=status,query,countryCode,country,city,isp HTTP/1.1\r\nHost: ip-api.com\r\n"
-                    + "User-Agent: IPLocator\r\nConnection: close\r\n\r\n"
+                    + "User-Agent: IPGuard\r\nConnection: close\r\n\r\n"
                 conn.send(content: Data(req.utf8), completion: .contentProcessed { _ in })
                 receive()
             case .failed, .waiting, .cancelled: finish(nil)  // waiting: no interface of this type
@@ -454,7 +454,7 @@ func notify(_ text: String) {
     center.requestAuthorization(options: [.alert]) { ok, _ in
         guard ok else { return }
         let c = UNMutableNotificationContent()
-        c.title = "IP Locator"
+        c.title = "IP Guard"
         c.body = text
         center.add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
     }
@@ -518,7 +518,7 @@ func installDKHelper(host: String) -> String? {
     let src = """
     do shell script quoted form of \(lit(helper)) & " install " & quoted form of \(lit(NSUserName())) \
     & " " & quoted form of \(lit(host)) \
-    with prompt "IP Locator needs your password once, to install the VPN for \(host)." with administrator privileges
+    with prompt "IP Guard needs your password once, to install the VPN for \(host)." with administrator privileges
     """
     var err: NSDictionary?
     NSAppleScript(source: src)?.executeAndReturnError(&err)
@@ -585,7 +585,7 @@ func installHelper() -> String? {
     }
     let src = """
     do shell script "/bin/bash " & quoted form of \(lit(bundled)) & " install " & quoted form of \(lit(NSUserName())) \
-    with prompt "IP Locator needs your password once, so it can block the internet while your IP is in Iran." \
+    with prompt "IP Guard needs your password once, so it can block the internet while your IP is in Iran." \
     with administrator privileges
     """
     var err: NSDictionary?
@@ -602,8 +602,8 @@ func isIPLiteral(_ s: String) -> Bool {
     return inet_pton(AF_INET, s, &a4) == 1 || inet_pton(AF_INET6, s, &a6) == 1
 }
 
-/// What IP Guard decides and why, for when something goes wrong: ~/Library/Logs/IP Locator - guard.log
-let guardLog = NSHomeDirectory() + "/Library/Logs/IP Locator - guard.log"
+/// What IP Guard decides and why, for when something goes wrong: ~/Library/Logs/IP Guard.log
+let guardLog = NSHomeDirectory() + "/Library/Logs/IP Guard.log"
 func glog(_ line: String) {
     let stamp = ISO8601DateFormatter().string(from: Date())
     guard let data = "[\(stamp)] \(line)\n".data(using: .utf8) else { return }
@@ -783,7 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         get { defaults.object(forKey: "vpnAutoReconnect") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "vpnAutoReconnect") }
     }
-    let dkLog = NSHomeDirectory() + "/Library/Logs/IP Locator - vpn.log"
+    let dkLog = NSHomeDirectory() + "/Library/Logs/IP Guard - VPN.log"
     /// VPN server ("host", "host:port" or a URL), the button's name, and whether it uses 2FA (Settings → VPN).
     var vpnServer: String {
         get { defaults.string(forKey: "vpnServer") ?? "" }
@@ -811,7 +811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     let defaults = UserDefaults.standard
     /// Exit country that means "not tunneled out" (orange dot). Defaults to the Mac's region.
-    /// Change: defaults write local.iplocator homeCountry DE
+    /// Change: defaults write local.ipguard homeCountry DE
     var homeCountry: String {
         defaults.string(forKey: "homeCountry")?.uppercased() ?? Locale.current.region?.identifier ?? ""
     }
@@ -1090,9 +1090,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         guardButton.translatesAutoresizingMaskIntoConstraints = false
         guardButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
         buttons = NSStackView(views: [
-            iconButton("ellipsis.circle.fill", "More: VPN, IP Guard, settings…", self, #selector(showMenuFromWindow(_:)), size: 13),
+            iconButton("ellipsis.circle.fill", "More: VPN, Guard, settings…", self, #selector(showMenuFromWindow(_:)), size: 13),
             iconButton("minus", "Minimize to the Dock", self, #selector(minimizeToDock)),
-            iconButton("xmark", "Quit IP Locator", NSApp, #selector(NSApplication.terminate(_:))),
+            iconButton("xmark", "Quit IP Guard", NSApp, #selector(NSApplication.terminate(_:))),
         ])
         buttons.orientation = .horizontal
         buttons.spacing = 2
@@ -1246,7 +1246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         extra.target = self
         extra.indentationLevel = 1
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit IP Locator", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit IP Guard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
     // MARK: Modes
@@ -1406,7 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
             let tabs = NSTabView()
             tabs.delegate = self
-            for (title, grid) in [("General", general), ("IP Guard", guardGrid), ("VPN", makeVPNGrid(label))] {
+            for (title, grid) in [("General", general), ("Guard", guardGrid), ("VPN", makeVPNGrid(label))] {
                 let pane = NSView()
                 grid.translatesAutoresizingMaskIntoConstraints = false
                 pane.addSubview(grid)
@@ -1434,7 +1434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                 tabs.heightAnchor.constraint(greaterThanOrEqualToConstant: 470),
             ])
             let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            w.title = "IP Locator Settings"
+            w.title = "IP Guard Settings"
             w.contentView = content
             w.isReleasedWhenClosed = false
             w.level = .statusBar  // not hidden behind the floating window
@@ -1972,7 +1972,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             a.bounds = NSRect(x: 0, y: -1.5, width: img.size.width, height: img.size.height)
             t.append(NSAttributedString(attachment: a))
         }
-        t.append(NSAttributedString(string: " IP Guard  ", attributes: [
+        t.append(NSAttributedString(string: " Guard  ", attributes: [
             .foregroundColor: fgColor, .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
         ]))
         guardButton.attributedTitle = t
@@ -2318,7 +2318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             let str = NSMutableAttributedString()
             // While IP Guard is on, its shield takes the dot's place, in its color:
             // green watching, yellow paused, red blocking.
-            if blockInIran, let img = NSImage(systemSymbolName: "shield.fill", accessibilityDescription: "IP Guard")?
+            if blockInIran, let img = NSImage(systemSymbolName: "shield.fill", accessibilityDescription: "Guard")?
                 .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .bold)
                     .applying(NSImage.SymbolConfiguration(paletteColors: [guardColor]))) {
                 let a = NSTextAttachment()
@@ -2334,7 +2334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                 .font: NSFont.systemFont(ofSize: 14),
             ]))
             button.attributedTitle = str
-            button.toolTip = "\(title.stringValue)\n\(sub.stringValue)" + (blockInIran ? "\nIP Guard on" : "")
+            button.toolTip = "\(title.stringValue)\n\(sub.stringValue)" + (blockInIran ? "\nGuard on" : "")
         }
         if !inMenuBar { resizePanel() }
     }
@@ -2355,7 +2355,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     }
 }
 
-// openconnect --authenticate runs vpn-sso, which runs this binary as `IPLocator --vpn-sso <url>`: sign in to
+// The app was called IP Locator until 2026-12-13: its settings move over on the first launch under the new name.
+migrateSettings(from: "local.iplocator", to: .standard)
+
+// openconnect --authenticate runs vpn-sso, which runs this binary as `IPGuard --vpn-sso <url>`: sign in to
 // ADFS with the credentials from Settings → VPN, hand the token to openconnect, and exit. No window.
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--vpn-sso" {
     func fail(_ message: String) -> Never {
@@ -2398,16 +2401,16 @@ let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.regular)  // shows in the Dock; clicking the Dock icon brings the window back
 
-// App menu (top of the screen while IP Locator is active): Hide and Quit with their usual shortcuts.
+// App menu (top of the screen while IP Guard is active): Hide and Quit with their usual shortcuts.
 let mainMenu = NSMenu()
 let appMenuItem = NSMenuItem()
 mainMenu.addItem(appMenuItem)
 let appMenu = NSMenu()
 appMenu.addItem(withTitle: "Settings…", action: #selector(AppDelegate.openSettings), keyEquivalent: ",").target = delegate
 appMenu.addItem(.separator())
-appMenu.addItem(withTitle: "Hide IP Locator", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+appMenu.addItem(withTitle: "Hide IP Guard", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
 appMenu.addItem(.separator())
-appMenu.addItem(withTitle: "Quit IP Locator", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+appMenu.addItem(withTitle: "Quit IP Guard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 appMenuItem.submenu = appMenu
 let editMenuItem = NSMenuItem()
 mainMenu.addItem(editMenuItem)

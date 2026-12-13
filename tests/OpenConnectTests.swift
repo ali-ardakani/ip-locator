@@ -26,7 +26,7 @@ func runOpenConnectTests() {
     // Sign-in runs the root-owned copy (quarantine cleared at install; the copy inside a downloaded app is
     // quarantined and macOS kills it); only vpn-sso, a shell script that runs the app itself, is in the bundle.
     checkEqual(DKPaths.signInOpenconnect, "/Library/PrivilegedHelperTools/iplocator-vpn/bin/openconnect", "sign-in uses the root-owned copy")
-    let sso = URL(fileURLWithPath: "/Users/a b/Applications/IP Locator.app/Contents/Resources/openconnect/vpn-sso")
+    let sso = URL(fileURLWithPath: "/Users/a b/Applications/IP Guard.app/Contents/Resources/openconnect/vpn-sso")
     let args = authenticateArguments(ssoBrowser: sso, server: "vpn.acme.com:28015", user: "u@x", tokenFile: nil)
     checkEqual(args.first, "--authenticate", "authenticate first")
     check(args.contains("--external-browser=\(sso.path)"), "path with spaces stays one argument")

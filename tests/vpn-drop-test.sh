@@ -1,12 +1,12 @@
 #!/bin/bash
-# Tests the VPN's auto-reconnect: cuts the connected VPN the way a server does (IP Locator did not ask for it),
-# then waits for IP Locator to reconnect by itself. Meanwhile it asks a website 5 times a second and counts any
+# Tests the VPN's auto-reconnect: cuts the connected VPN the way a server does (IP Guard did not ask for it),
+# then waits for IP Guard to reconnect by itself. Meanwhile it asks a website 5 times a second and counts any
 # request that got out over Wi-Fi/Ethernet instead of the tunnel: with IP Guard on, that is a leak.
 #
 #   tests/vpn-drop-test.sh             cut, wait up to 3 minutes, report
 #   tests/vpn-drop-test.sh --wait 600  wait longer (e.g. to watch several retries)
 #
-# Needs: the VPN connected from IP Locator, and "Reconnect by itself" on in Settings → VPN.
+# Needs: the VPN connected from IP Guard, and "Reconnect by itself" on in Settings → VPN.
 set -uo pipefail
 
 WAIT=180
@@ -17,14 +17,14 @@ for h in /Library/PrivilegedHelperTools/iplocator-vpn-root; do
   [[ -x "$h" ]] && HELPER=$h && break
 done
 VPNLOG=""
-for l in "$HOME/Library/Logs/IP Locator - vpn.log"; do
+for l in "$HOME/Library/Logs/IP Guard - VPN.log"; do
   [[ -f "$l" ]] && VPNLOG=$l && break
 done
 FIREWALL=/Library/PrivilegedHelperTools/iplocator-firewall
 
-[[ -n "$HELPER" ]] || { echo "No VPN helper installed: connect the VPN from IP Locator once first."; exit 1; }
+[[ -n "$HELPER" ]] || { echo "No VPN helper installed: connect the VPN from IP Guard once first."; exit 1; }
 vpn_up() { pgrep -u root -x openconnect >/dev/null && ifconfig | grep -A3 '^utun' | grep -q 'inet '; }
-vpn_up || { echo "The VPN is not connected. Connect it from IP Locator, then run this again."; exit 1; }
+vpn_up || { echo "The VPN is not connected. Connect it from IP Guard, then run this again."; exit 1; }
 firewall() { [[ -x "$FIREWALL" ]] && sudo -n "$FIREWALL" status 2>/dev/null || echo "not installed"; }
 
 # The Mac's own addresses on Wi-Fi/Ethernet: a request answered from one of these did not use the tunnel.

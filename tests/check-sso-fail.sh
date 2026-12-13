@@ -5,7 +5,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-swiftc -swift-version 5 -target arm64-apple-macos13.0 main.swift VPN/*.swift -o "$T/IPLocator" 2>/dev/null || { echo "FAIL build"; exit 1; }
+swiftc -swift-version 5 -target arm64-apple-macos13.0 main.swift VPN/*.swift -o "$T/IPGuard" 2>/dev/null || { echo "FAIL build"; exit 1; }
 cat > "$T/parent.swift" <<'SW'
 import Foundation
 let p = Process()
@@ -17,7 +17,7 @@ print("parent was not stopped")
 SW
 swiftc "$T/parent.swift" -o "$T/openconnect" 2>/dev/null
 start=$(date +%s)
-IPL_VPN_KEYCHAIN_PREFIX="test-none-$$-" "$T/openconnect" "$T/IPLocator" >"$T/out" 2>"$T/err"; rc=$?
+IPL_VPN_KEYCHAIN_PREFIX="test-none-$$-" "$T/openconnect" "$T/IPGuard" >"$T/out" 2>"$T/err"; rc=$?
 took=$(( $(date +%s) - start ))
 if [[ $rc -ne 0 && $took -lt 10 ]] && grep -q '^vpn-sso: ' "$T/err" && ! grep -q 'not stopped' "$T/out"; then
   echo "ok   failing vpn-sso stops openconnect (${took}s): $(grep '^vpn-sso: ' "$T/err" | head -1)"
