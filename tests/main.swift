@@ -14,6 +14,10 @@ func checkEqual<T: Equatable>(_ a: T, _ b: T, _ name: String, file: String = #fi
     if a != b { failures += 1; print("FAIL \(name): \(a) != \(b)  (\(file):\(line))") }
 }
 
+// tests/run.sh passes a test build of the Keychain reader (test items, any caller), then the shipped one.
+DKKeychain.reader = CommandLine.arguments[1]
+let shippedKeychainReader = CommandLine.arguments[2]
+
 let suites: [(String, () -> Void)] = [
     ("TOTP", runTOTPTests),
     ("OTPImport", runOTPImportTests),
@@ -25,6 +29,7 @@ let suites: [(String, () -> Void)] = [
     ("SignInFailure", runSignInFailureTests),
     ("Speed", runSpeedTests),
     ("VPNSupport", runVPNSupportTests),
+    ("Reconnect", runReconnectTests),
 ]
 for (name, run) in suites {
     let before = failures

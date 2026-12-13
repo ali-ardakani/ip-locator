@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 NAME="IP Locator"
-VERSION="2.0.0"
+VERSION="2.1.0"
 FINAL="$HOME/Applications/$NAME.app"
 BUILD="$(mktemp -d)"
 # Assemble in a temp folder, then swap: overwriting a signed binary in place makes macOS kill it.
@@ -19,6 +19,10 @@ for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" main.swift VPN/*.swift -o "$BUILD/IPLocator-$arch"
 done
 lipo -create "$BUILD/IPLocator-arm64" "$BUILD/IPLocator-x86_64" -output "$APP/Contents/MacOS/IPLocator"
+# Keychain reader: the binary kept in the repo, never rebuilt here (see keychain/build.sh).
+[[ "$(shasum -a 256 keychain/IPLocatorKeychain.c | awk '{print $1}')" == "$(cat keychain/IPLocatorKeychain.c.sha256)" ]] || {
+  echo "build: keychain/IPLocatorKeychain.c changed; run keychain/build.sh (everyone is asked once more)" >&2; exit 1; }
+cp keychain/IPLocatorKeychain "$APP/Contents/MacOS/IPLocatorKeychain"
 # Firewall helper for "Block Internet in Iran"; the app installs it as root on first use.
 install -m 755 firewall.sh "$APP/Contents/Resources/iplocator-firewall"
 # VPN: openconnect for Apple Silicon and macOS 15 with its libraries, and the root helper that runs its
@@ -64,6 +68,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict></plist>
 EOF
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+# Signing the app must leave the reader as it is, or macOS would ask for the Keychain again.
+cdhash() { codesign -dvvv "$1" 2>&1 | awk -F= '/^CDHash=/{print $2}'; }
+[[ "$(cdhash "$APP/Contents/MacOS/IPLocatorKeychain")" == "$(cdhash keychain/IPLocatorKeychain)" ]] || {
+  echo "build: the Keychain reader changed while signing the app" >&2; exit 1; }
 
 if [[ "${1:-}" == "--dist" || "${1:-}" == "--zip" ]]; then
   mkdir -p dist

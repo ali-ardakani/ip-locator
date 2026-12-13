@@ -100,7 +100,9 @@ For Cisco AnyConnect servers (as openconnect speaks it). Sign-in works two ways:
 2. If the server asks for a 6-digit code, tick **2FA** and give the app the secret behind your authenticator: **Scan with Camera…** (hold your phone up to the Mac) or **From Image…**. In Google Authenticator: ⋮ → **Transfer accounts** → **Export accounts**; if the export holds several accounts, pick the VPN's. Compare **Code now** with your phone, then **Save**.
 3. Click the VPN button. The first time, macOS asks for your password once to install the VPN helper; after that, Touch ID.
 
-Everything is kept in your Mac's Keychain. The log is at ⋯ → **Show VPN Log**.
+If the VPN drops on its own (the server ends the session, the network goes away), it reconnects by itself, without Touch ID: after 5, 15 and 30 seconds, then every minute, up to 10 tries. It never reconnects after you disconnect it, and it stops at once if the server refuses your password or 2FA code, so retries cannot lock your account. Click the button while it waits to stop it, or untick **Reconnect** in Settings → VPN.
+
+Everything is kept in your Mac's Keychain. The first time, macOS asks whether `IPLocatorKeychain` may use each of the three items: enter your Mac password and choose **Always Allow**. That small program does every Keychain read and write, answers only IP Locator, and stays the same across updates, so the answer lasts. The log is at ⋯ → **Show VPN Log**.
 
 How it is put together:
 
@@ -124,6 +126,7 @@ sudo rm -rf /Library/PrivilegedHelperTools/iplocator-vpn /Library/PrivilegedHelp
 
 - `main.swift`: the app.
 - `VPN/`: TOTP codes, 2FA import (text, `otpauth://`, Google Authenticator export QR, camera), Keychain, ADFS sign-in, openconnect output.
+- `keychain/`: `IPLocatorKeychain`, the Keychain reader, kept as a built binary so it stays the same across updates; `keychain/build.sh` rebuilds it when its source changes.
 - `firewall.sh`: the IP Guard firewall helper.
 - `iplocator-vpn-root`: the VPN helper.
 - `bundle-openconnect.sh`: puts openconnect and its libraries into the app.

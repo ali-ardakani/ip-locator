@@ -15,27 +15,46 @@ enum DKKeychain {
          kSecAttrAccount as String: NSUserName()]
     }
 
+    /// Reads and writes go through IPLocatorKeychain (keychain/), a small program that stays the same
+    /// across app updates, so macOS's "Always Allow" for it lasts. Tests point this at a test build.
+    static var reader = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("IPLocatorKeychain").path
+
+    private static func runReader(_ args: [String], input: String? = nil) -> (status: Int32, out: Data) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: reader)
+        p.arguments = args
+        let out = Pipe(), inp = Pipe()
+        p.standardOutput = out
+        p.standardInput = inp
+        guard (try? p.run()) != nil else { return (-1, Data()) }
+        inp.fileHandleForWriting.write(Data((input ?? "").utf8))
+        try? inp.fileHandleForWriting.close()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, data)
+    }
+
     static func get(_ service: String) -> String? {
+        let r = runReader(["get", service])
+        return r.status == 0 ? String(data: r.out, encoding: .utf8) : nil
+    }
+
+    /// Whether the item exists. Reads only its attributes, never the secret, so macOS does not ask
+    /// for the Keychain password.
+    static func has(_ service: String) -> Bool {
         var q = query(service)
-        q[kSecReturnData as String] = true
+        q[kSecReturnAttributes as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return String(data: d, encoding: .utf8)
+        return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess
     }
 
     @discardableResult
     static func set(_ service: String, _ value: String) -> Bool {
-        let data = Data(value.utf8)
-        let status = SecItemUpdate(query(service) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
-        var q = query(service)
-        q[kSecValueData as String] = data
-        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+        runReader(["set", service], input: value).status == 0
     }
 
     static func delete(_ service: String) {
-        SecItemDelete(query(service) as CFDictionary)
+        _ = runReader(["delete", service])
     }
 }

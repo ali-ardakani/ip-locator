@@ -477,7 +477,6 @@ func touchID(_ reason: String, then done: @escaping (Bool, String) -> Void) {
     }
 }
 
-enum DKState { case off, connecting, connected, disconnecting, failed }
 
 // MARK: - Firewall: block the internet while the IP is in Iran
 
@@ -652,6 +651,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     var dkProcess: Process?
     var dkError = ""
     var dkTimer: Timer?
+    /// The user connected the VPN and has not disconnected it since: if it drops, reconnect.
+    var dkWantUp = false
+    var dkRetries = 0
+    var dkRetryTimer: Timer?
+    var dkPolledOnce = false
+    /// Settings → VPN: reconnect by itself when the VPN drops (on unless turned off).
+    var vpnAutoReconnect: Bool {
+        get { defaults.object(forKey: "vpnAutoReconnect") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "vpnAutoReconnect") }
+    }
     let dkLog = NSHomeDirectory() + "/Library/Logs/IP Locator - vpn.log"
     /// VPN server ("host", "host:port" or a URL), the button's name, and whether it uses 2FA (Settings → VPN).
     var vpnServer: String {
@@ -712,10 +721,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     let vpnUserField = NSTextField()
     let vpnPasswordField = NSSecureTextField()
     let vpnTwoFactorBox = NSButton(checkboxWithTitle: "The server asks for a 6-digit code (2FA)", target: nil, action: nil)
+    let vpnAutoBox = NSButton(checkboxWithTitle: "Reconnect by itself when the VPN drops", target: nil, action: nil)
     let vpnSecretField = NSSecureTextField()
     let vpnCodeLabel = NSTextField(labelWithString: "")
     let vpnStatus = NSTextField(wrappingLabelWithString: "")
     var vpnPendingSecret: OTPAccount?   // from a scan or an image, until Save
+    var vpnSavedSecret: OTPAccount?     // read once when the VPN tab opens, for "Code now"
     var vpnCodeTimer: Timer?
     var cameraScanner: QRCameraScanner?
     var modePopup: NSPopUpButton?
@@ -1318,6 +1329,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         vpnUserField.placeholderString = "name@company.com"
         vpnTwoFactorBox.target = self
         vpnTwoFactorBox.action = #selector(vpnTwoFactorChanged)
+        vpnAutoBox.target = self
+        vpnAutoBox.action = #selector(vpnAutoChanged)
         let scan = NSButton(title: "Scan with Camera…", target: self, action: #selector(vpnScanCamera))
         let image = NSButton(title: "From Image…", target: self, action: #selector(vpnScanImage))
         let secretButtons = NSStackView(views: [scan, image])
@@ -1342,6 +1355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             [NSGridCell.emptyContentView, secretButtons],
             [label("Code now:"), vpnCodeLabel],
             [NSGridCell.emptyContentView, note],
+            [label("Reconnect:"), vpnAutoBox],
             [NSGridCell.emptyContentView, save],
             [NSGridCell.emptyContentView, vpnStatus],
         ])
@@ -1361,13 +1375,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     func vpnLoad() {
         vpnNameField.stringValue = defaults.string(forKey: "vpnName") ?? ""
         vpnServerField.stringValue = vpnServer
-        vpnUserField.stringValue = DKKeychain.get(DKKeychain.username) ?? ""
+        // The username is shown, so it is read (once); password and secret only say whether they are saved.
+        vpnUserField.stringValue = DKKeychain.has(DKKeychain.username) ? DKKeychain.get(DKKeychain.username) ?? "" : ""
         vpnPasswordField.stringValue = ""
-        vpnPasswordField.placeholderString = DKKeychain.get(DKKeychain.password) == nil ? "Password" : "Saved (leave empty to keep)"
+        vpnPasswordField.placeholderString = !DKKeychain.has(DKKeychain.password) ? "Password" : "Saved (leave empty to keep)"
         vpnTwoFactorBox.state = vpnTwoFactor ? .on : .off
+        vpnAutoBox.state = vpnAutoReconnect ? .on : .off
         vpnSecretField.stringValue = ""
         vpnPendingSecret = nil
-        vpnSecretField.placeholderString = DKKeychain.get(DKKeychain.totp) == nil ? "Scan the QR code, or paste the secret" : "Saved (leave empty to keep)"
+        vpnSavedSecret = vpnTwoFactor && DKKeychain.has(DKKeychain.totp)
+            ? DKKeychain.get(DKKeychain.totp).flatMap(base32Decode).map {
+                OTPAccount(name: "", issuer: "", secret: $0, algorithm: .sha1, digits: 6) }
+            : nil
+        vpnSecretField.placeholderString = !DKKeychain.has(DKKeychain.totp) ? "Scan the QR code, or paste the secret" : "Saved (leave empty to keep)"
         vpnStatus.stringValue = ""
         vpnTwoFactorChanged()
         vpnCodeTimer?.invalidate()
@@ -1375,6 +1395,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         RunLoop.main.add(t, forMode: .common)
         vpnCodeTimer = t
         vpnShowCode()
+    }
+
+    /// Takes effect at once; turning it off also stops a reconnect that is waiting.
+    @objc func vpnAutoChanged() {
+        vpnAutoReconnect = vpnAutoBox.state == .on
+        if !vpnAutoReconnect, dkRetryTimer != nil { dkStopReconnecting() }
     }
 
     @objc func vpnTwoFactorChanged() {
@@ -1389,9 +1415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         if let p = vpnPendingSecret { return p }
         let typed = vpnSecretField.stringValue
         if !typed.isEmpty { return parseOTPText(typed).first }
-        return DKKeychain.get(DKKeychain.totp).flatMap(base32Decode).map {
-            OTPAccount(name: "", issuer: "", secret: $0, algorithm: .sha1, digits: 6)
-        }
+        return vpnSavedSecret
     }
 
     func vpnShowCode() {
@@ -1454,13 +1478,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         guard serverHost(server) != nil else { vpnSay("Enter the server, like vpn.example.com:443.", error: true); return }
         guard !user.isEmpty else { vpnSay("Enter the username.", error: true); return }
         let password = vpnPasswordField.stringValue
-        guard !password.isEmpty || DKKeychain.get(DKKeychain.password) != nil else { vpnSay("Enter the password.", error: true); return }
+        guard !password.isEmpty || DKKeychain.has(DKKeychain.password) else { vpnSay("Enter the password.", error: true); return }
         let twoFactor = vpnTwoFactorBox.state == .on
         var newSecret: OTPAccount?
         if twoFactor {
             newSecret = vpnPendingSecret ?? (vpnSecretField.stringValue.isEmpty ? nil : parseOTPText(vpnSecretField.stringValue).first)
             if !vpnSecretField.stringValue.isEmpty, newSecret == nil { vpnSay("That is not a 2FA secret.", error: true); return }
-            guard newSecret != nil || DKKeychain.get(DKKeychain.totp) != nil else {
+            guard newSecret != nil || DKKeychain.has(DKKeychain.totp) else {
                 vpnSay("Scan the 2FA QR code, or paste the secret.", error: true); return
             }
             if let a = newSecret, a.algorithm != .sha1 || a.digits != 6 {
@@ -1475,6 +1499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         vpnServer = server
         vpnName = vpnNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         vpnTwoFactor = twoFactor
+        vpnAutoReconnect = vpnAutoBox.state == .on
         vpnLoad()
         vpnSay("Saved. Click \(vpnName) to connect.", error: false)
         renderDK()
@@ -1513,12 +1538,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     // MARK: VPN
 
     var dkMenuTitle: String {
+        if dkRetryTimer != nil { return "Stop Reconnecting \(vpnName)" }
         switch dkState {
         case .off, .failed: return "Connect \(vpnName)"
         case .connecting: return "Cancel \(vpnName)"
         case .connected: return "Disconnect \(vpnName)"
         case .disconnecting: return "Disconnecting \(vpnName)…"
         }
+    }
+
+    /// Settings → VPN has everything it needs, checked without reading any secret (no Keychain prompt).
+    var vpnLooksSetUp: Bool {
+        serverHost(vpnServer) != nil && DKKeychain.has(DKKeychain.username) && DKKeychain.has(DKKeychain.password)
+            && (!vpnTwoFactor || DKKeychain.has(DKKeychain.totp))
     }
 
     /// The server and credentials Settings → VPN holds, or nil when something is missing.
@@ -1532,13 +1564,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     }
 
     @objc func dkToggle() {
+        // Waiting to reconnect: a click stops it.
+        if dkRetryTimer != nil { dkStopReconnecting(); return }
         if dkState == .off || dkState == .failed, !vpnSupported() {
             alert("The VPN needs a newer Mac", "It runs on Macs with Apple Silicon and macOS 15 or later.")
             return
         }
         if dkState == .off || dkState == .failed {
             // Not set up yet: Settings → VPN instead of an error.
-            guard vpnSetup() != nil, let host = serverHost(vpnServer) else { openVPNSettings(); return }
+            guard vpnLooksSetUp, let host = serverHost(vpnServer) else { openVPNSettings(); return }
             if !dkHelperCurrent {
                 NSApp.activate(ignoringOtherApps: true)
                 if let err = installDKHelper(host: host) {
@@ -1550,10 +1584,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         }
         switch dkState {
         case .off, .failed:
-            touchID("connect to \(vpnName)") { ok, why in ok ? self.dkConnect() : self.dkAuthFailed(why) }
+            touchID("connect to \(vpnName)") { ok, why in
+                guard ok else { self.dkAuthFailed(why); return }
+                self.dkWantUp = true
+                self.dkRetries = 0
+                self.dkConnect()
+            }
         case .connected:
-            touchID("disconnect \(vpnName)") { ok, why in ok ? self.dkDisconnect() : self.dkAuthFailed(why) }
-        case .connecting: dkDisconnect()
+            touchID("disconnect \(vpnName)") { ok, why in
+                guard ok else { self.dkAuthFailed(why); return }
+                self.dkWantUp = false
+                self.dkDisconnect()
+            }
+        case .connecting:
+            dkWantUp = false
+            dkDisconnect()
         case .disconnecting: break
         }
     }
@@ -1581,9 +1626,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     /// Two steps: the bundled openconnect signs in as the user (ADFS through vpn-sso, or username, password
     /// and 2FA code itself), then the root helper connects the root-owned copy with the session cookie.
-    func dkConnect() {
+    /// `freshLog` false (a reconnect) keeps the log, so it still shows why the VPN dropped.
+    func dkConnect(freshLog: Bool = true) {
         guard let setup = vpnSetup() else { openVPNSettings(); return }
-        FileManager.default.createFile(atPath: dkLog, contents: nil)
+        if freshLog || !FileManager.default.fileExists(atPath: dkLog) { FileManager.default.createFile(atPath: dkLog, contents: nil) }
         let fd = open(dkLog, O_WRONLY | O_APPEND)  // openconnect (as root) appends to the same log
         let log = fd >= 0 ? FileHandle(fileDescriptor: fd, closeOnDealloc: true) : FileHandle.nullDevice
         // The 2FA secret goes to openconnect in a file only this user can read, gone when it exits.
@@ -1666,7 +1712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     /// The most useful error from the log, shown on the button.
     func dkFailedFromLog(_ fallback: String) {
         let text = (try? String(contentsOfFile: dkLog, encoding: .utf8)) ?? ""
-        dkError = signInFailureMessage(log: text, fallback: fallback)
+        dkError = signInFailureMessage(log: lastSignInAttempt(text), fallback: fallback)
         setDK(.failed)
     }
 
@@ -1699,6 +1745,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         let rootOC = processRunning("openconnect", user: "root")
         let child = dkProcess?.isRunning == true
         let up: DKState = rootOC ? (vpnInterfaceUp() ? .connected : .connecting) : (child ? .connecting : .off)
+        // The app started while the VPN was up (a relaunch or an update): keep it up as well.
+        if !dkPolledOnce { dkPolledOnce = true; if rootOC { dkWantUp = true } }
         switch dkState {
         case .disconnecting: if !rootOC && !child { setDK(.off) }
         case .failed: if rootOC { setDK(up) }
@@ -1708,9 +1756,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     func setDK(_ s: DKState) {
         if s != dkState, s != .failed { dkError = "" }
+        let was = dkState
         let changed = s != dkState
         dkState = s
-        if changed { renderDK() }
+        if s == .connected { dkRetries = 0 }
+        if changed { dkMaybeReconnect(from: was, to: s); renderDK() }
+    }
+
+    /// The VPN went off or failed: reconnect it if the user still wants it up (see reconnectDecision).
+    func dkMaybeReconnect(from was: DKState, to s: DKState) {
+        switch reconnectDecision(enabled: vpnAutoReconnect, wantUp: dkWantUp, from: was, to: s,
+                                 attempts: dkRetries, error: dkError) {
+        case .nothing: return
+        case .giveUp(let why):
+            dkWantUp = false
+            dkRetries = 0
+            dkError = why
+            dkState = .failed
+            dkLogLine("auto-reconnect: \(why)")
+        case .retry(let attempt, let after):
+            dkRetries = attempt
+            dkLogLine("auto-reconnect: \(was == .connected ? "the VPN dropped; " : "")try \(attempt) of \(maxReconnectAttempts) in \(Int(after)) s")
+            dkRetryTimer?.invalidate()
+            dkRetryTimer = Timer.scheduledTimer(withTimeInterval: after, repeats: false) { [weak self] _ in self?.dkAutoConnect() }
+        }
+    }
+
+    /// A reconnect: no Touch ID (the user already approved this connection), and the log is kept.
+    func dkAutoConnect() {
+        dkRetryTimer = nil
+        guard dkWantUp, dkState == .off || dkState == .failed else { renderDK(); return }
+        guard vpnLooksSetUp, dkHelperCurrent else {
+            dkWantUp = false
+            dkRetries = 0
+            dkError = "Stopped reconnecting: the VPN needs setting up again. Click to connect."
+            dkState = .failed
+            renderDK()
+            return
+        }
+        dkConnect(freshLog: false)
+    }
+
+    func dkStopReconnecting() {
+        dkWantUp = false
+        dkRetries = 0
+        dkRetryTimer?.invalidate()
+        dkRetryTimer = nil
+        dkLogLine("auto-reconnect: stopped by the user")
+        renderDK()
     }
 
     /// Grey when off, green when on and watching, yellow while the internet is paused for a network
@@ -1748,8 +1841,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     func renderDK() {
         let (c, label, tip): (NSColor, String, String) = {
+            if dkRetryTimer != nil {
+                return (.systemYellow, vpnName, "The VPN dropped. Reconnecting (try \(dkRetries) of \(maxReconnectAttempts))… click to stop")
+            }
             switch dkState {
-            case .off: return (.systemGray, vpnName, vpnSetup() == nil ? "Set up the VPN in Settings" : "Connect to \(vpnName)")
+            case .off: return (.systemGray, vpnName, !vpnLooksSetUp ? "Set up the VPN in Settings" : "Connect to \(vpnName)")
             case .connecting: return (.systemYellow, vpnName, "Connecting… click to cancel")
             case .connected: return (.systemGreen, vpnName, "Connected. Click to disconnect")
             case .disconnecting: return (.systemYellow, vpnName, "Disconnecting…")
@@ -1762,7 +1858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         ]))
         dkButton.attributedTitle = t
         // Spinner only while connecting or disconnecting, and only when the button is visible.
-        let busy = (dkState == .connecting || dkState == .disconnecting) && !dkButton.isHidden
+        let busy = (dkState == .connecting || dkState == .disconnecting || dkRetryTimer != nil) && !dkButton.isHidden
         dkSpinner.isHidden = !busy
         if busy { dkSpinner.startAnimation(nil) } else { dkSpinner.stopAnimation(nil) }
         dkButton.toolTip = tip
