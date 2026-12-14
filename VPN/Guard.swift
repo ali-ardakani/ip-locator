@@ -64,3 +64,58 @@ func localIPv4(signature: String) -> String? {
     }
     return (entries.first { $0.0 == "en0" } ?? entries.first)?.1
 }
+
+// MARK: - VPN programs and their servers
+
+/// Proxy and tunnel VPN cores known by name: the start of the program's file name, as `lsof -c` matches
+/// (v2rayN runs xray, or sing-box for its TUN mode).
+let vpnCores = ["xray", "v2ray", "sing-box", "mihomo", "clash", "hysteria", "tuic", "naive", "trojan",
+                "sslocal", "ss-local", "brook", "tun2socks", "Hiddify", "HiddifyCli", "v2box", "openvpn", "wireguard-go"]
+
+/// The Network Extension kinds that carry VPN traffic to a server: packet tunnels (most VPN apps: V2Box, Happ,
+/// WireGuard, Outline, …) and app proxies. Content filters and DNS proxies are not VPNs.
+let vpnProviderTypes: Set<String> = ["com.apple.networkextension.packet-tunnel", "com.apple.networkextension.app-proxy"]
+
+/// The extension bundle a program runs from (`…/X.appex` or `…/X.systemextension`), or nil.
+func extensionBundle(ofExecutable path: String) -> String? {
+    for ext in [".appex/", ".systemextension/"] {
+        if let r = path.range(of: ext, options: .backwards) { return String(path[..<r.upperBound].dropLast()) }
+    }
+    return nil
+}
+
+/// Whether an extension's Info.plist makes it a VPN: an app extension at a VPN extension point, or a system
+/// extension that provides a VPN class.
+func isVPNExtension(infoPlist p: [String: Any]) -> Bool {
+    if let point = (p["NSExtension"] as? [String: Any])?["NSExtensionPointIdentifier"] as? String {
+        return vpnProviderTypes.contains(point)
+    }
+    let classes = ((p["NetworkExtension"] as? [String: Any])?["NEProviderClasses"] as? [String: Any])?.keys
+    return classes?.contains { vpnProviderTypes.contains($0) } ?? false
+}
+
+/// Whether a program is a VPN core known by name.
+func isVPNCore(executable path: String) -> Bool {
+    let name = (path as NSString).lastPathComponent
+    return vpnCores.contains { name.hasPrefix($0) }
+}
+
+/// Remote addresses in `lsof -F n` output: "n10.0.0.2:5000->1.2.3.4:443" gives 1.2.3.4. Loopback and
+/// link-local addresses are left out, and each address comes once.
+func lsofRemoteAddresses(_ out: String) -> [String] {
+    var addrs: [String] = []
+    for line in out.split(separator: "\n") where line.hasPrefix("n") && line.contains("->") {
+        guard let remote = line.components(separatedBy: "->").last else { continue }  // "1.2.3.4:443" or "[::1]:443"
+        var host = remote
+        if host.hasPrefix("["), let end = host.firstIndex(of: "]") {
+            host = String(host[host.index(after: host.startIndex)..<end])
+        } else if let colon = host.lastIndex(of: ":") {
+            host = String(host[..<colon])
+        }
+        var a4 = in_addr(), a6 = in6_addr()
+        guard inet_pton(AF_INET, host, &a4) == 1 || inet_pton(AF_INET6, host, &a6) == 1,
+              !host.hasPrefix("127."), host != "::1", !host.lowercased().hasPrefix("fe80") else { continue }
+        if !addrs.contains(host) { addrs.append(host) }
+    }
+    return addrs
+}

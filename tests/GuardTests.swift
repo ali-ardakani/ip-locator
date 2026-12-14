@@ -55,4 +55,45 @@ func runGuardTests() {
     checkEqual(localIPv4(signature: "en0=169.254.10.2;en5=10.0.0.7"), "10.0.0.7", "skips a self-assigned address")
     checkEqual(localIPv4(signature: "en5=10.0.0.7;en0=192.168.1.4"), "192.168.1.4", "Wi-Fi (en0) first")
     checkEqual(localIPv4(signature: "utun4=10.8.0.2"), nil, "no local network")
+
+    // Any app's VPN extension counts as a VPN program, found by where it runs from (V2Box and Happ have
+    // packet tunnels named PacketTunnel and Tunnel); widgets, content filters and DNS proxies do not.
+    checkEqual(extensionBundle(ofExecutable: "/Applications/V2Box.app/Contents/PlugIns/PacketTunnel.appex/Contents/MacOS/PacketTunnel"),
+               "/Applications/V2Box.app/Contents/PlugIns/PacketTunnel.appex", "app extension bundle")
+    checkEqual(extensionBundle(ofExecutable: "/Library/SystemExtensions/AB12/com.wg.ext.systemextension/Contents/MacOS/com.wg.ext"),
+               "/Library/SystemExtensions/AB12/com.wg.ext.systemextension", "system extension bundle")
+    checkEqual(extensionBundle(ofExecutable: "/Applications/Happ.app/Contents/MacOS/Happ"), nil, "an app is not an extension")
+    func appex(_ point: String) -> [String: Any] { ["NSExtension": ["NSExtensionPointIdentifier": point]] }
+    func sysex(_ kinds: [String]) -> [String: Any] {
+        ["NetworkExtension": ["NEProviderClasses": Dictionary(uniqueKeysWithValues: kinds.map { ($0, "Provider") })]]
+    }
+    check(isVPNExtension(infoPlist: appex("com.apple.networkextension.packet-tunnel")), "packet tunnel app extension: VPN")
+    check(isVPNExtension(infoPlist: appex("com.apple.networkextension.app-proxy")), "app proxy app extension: VPN")
+    check(!isVPNExtension(infoPlist: appex("com.apple.widgetkit-extension")), "widget: not a VPN")
+    check(!isVPNExtension(infoPlist: appex("com.apple.networkextension.filter-data")), "content filter: not a VPN")
+    check(isVPNExtension(infoPlist: sysex(["com.apple.networkextension.packet-tunnel"])), "packet tunnel system extension: VPN")
+    check(!isVPNExtension(infoPlist: sysex(["com.apple.networkextension.filter-data", "com.apple.networkextension.dns-proxy"])),
+          "filter and DNS proxy system extension: not a VPN")
+    check(!isVPNExtension(infoPlist: [:]), "no Info.plist: not a VPN")
+    check(isVPNCore(executable: "/Applications/v2rayN.app/Contents/MacOS/bin/xray/xray"), "xray by name")
+    check(isVPNCore(executable: "/opt/homebrew/bin/sing-box"), "sing-box by name")
+    check(!isVPNCore(executable: "/Applications/Safari.app/Contents/MacOS/Safari"), "Safari: not a VPN")
+
+    // Where they connect: remote addresses only, no loopback or link-local, each once.
+    let lsof = """
+    p812
+    f9
+    n10.0.0.2:51000->203.0.113.7:443
+    f10
+    n*:1080
+    f11
+    n127.0.0.1:51001->127.0.0.1:10808
+    f12
+    n[2001:db8::2]:51002->[2001:db8::9]:8443
+    f13
+    n10.0.0.2:51003->203.0.113.7:443
+    f14
+    n[fe80::1%en0]:5353->[fe80::2%en0]:5353
+    """
+    checkEqual(lsofRemoteAddresses(lsof), ["203.0.113.7", "2001:db8::9"], "VPN server addresses from lsof")
 }
