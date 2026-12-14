@@ -2220,6 +2220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         if busy { dkSpinner.startAnimation(nil) } else { dkSpinner.stopAnimation(nil) }
         dkButton.toolTip = tip
         dkButton.layer?.backgroundColor = cg(dkState == .connected ? NSColor.systemGreen.withAlphaComponent(0.25) : chipColor)
+        renderStatusItem()
         if panel != nil, !inMenuBar { resizePanel() }
     }
 
@@ -2553,6 +2554,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         renderGuard()
         updateMenuInfo()
         if panel != nil { syncStatusItem() }
+        renderStatusItem()
+        if !inMenuBar { resizePanel() }
+    }
+
+    /// The VPN from Settings in the menu bar: a green lock while connected, yellow while connecting or reconnecting.
+    var vpnBadgeColor: NSColor? {
+        if dkRetryTimer != nil { return .systemYellow }
+        switch dkState {
+        case .connected: return .systemGreen
+        case .connecting, .disconnecting: return .systemYellow
+        case .off, .failed: return nil
+        }
+    }
+
+    func renderStatusItem() {
         if let button = statusItem?.button {
             let str = NSMutableAttributedString()
             // While IP Guard is on, its shield takes the dot's place, in its color:
@@ -2567,13 +2583,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                     .foregroundColor: color, .font: NSFont.systemFont(ofSize: 11), .baselineOffset: 1,
                 ]))
             }
+            if let c = vpnBadgeColor,
+               let img = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "VPN")?
+                   .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .bold)
+                       .applying(NSImage.SymbolConfiguration(paletteColors: [c]))) {
+                let a = NSTextAttachment()
+                a.image = img
+                a.bounds = NSRect(x: 0, y: -0.5, width: img.size.width, height: img.size.height)
+                str.append(NSAttributedString(string: " "))
+                str.append(NSAttributedString(attachment: a))
+            }
             str.append(NSAttributedString(string: " \(flagLabel.stringValue)", attributes: [
                 .font: NSFont.systemFont(ofSize: 14),
             ]))
             button.attributedTitle = str
-            button.toolTip = "\(title.stringValue)\n\(sub.stringValue)" + (blockInIran ? "\nGuard on" : "")
+            let vpn = dkRetryTimer != nil ? "\n\(vpnName): reconnecting"
+                : dkState == .connected ? "\n\(vpnName): connected"
+                : dkState == .connecting ? "\n\(vpnName): connecting" : ""
+            button.toolTip = "\(title.stringValue)\n\(sub.stringValue)" + (blockInIran ? "\nGuard on" : "") + vpn
         }
-        if !inMenuBar { resizePanel() }
     }
 
     func resizePanel() {
