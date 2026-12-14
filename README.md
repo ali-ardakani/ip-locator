@@ -14,7 +14,7 @@ A small macOS app that keeps your Mac from going online with an Iranian IP (**Gu
 - Status dot: green when traffic leaves from another country than your own, orange when it leaves from your home country, red when there is no internet.
 - Updates every 5 seconds and right away when the network changes.
 - Stays on top of other windows, on the desktop you are on. Drag it anywhere; it remembers its position.
-- Minimize it to the Dock (`–`), or move it to the menu bar (⋯ → **Move to Menu Bar**). The menu bar icon's menu shows the same details plus live download and upload speed.
+- Minimize it to the Dock (`–`), or move it to the menu bar (⋯ → **Move to Menu Bar**). The menu bar icon's menu shows the same details plus live download and upload speed. A lock beside the icon shows the app's own VPN: green while connected, yellow while it connects or reconnects.
 - **Guard**: while your IP is in Iran, block the whole internet or close the apps you choose (see below).
 - **VPN**: Cisco AnyConnect servers, with Microsoft ADFS sign-in and 2FA codes filled in for you (see below).
 - Settings (`⌘,`): **Reset Everything…** (start over as if never installed), how the app opens, whether it shows in the Dock (off: menu bar only), whether the menu bar icon is always there, and light, dark or system appearance.
