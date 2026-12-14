@@ -176,6 +176,9 @@ func runADFSTests() {
     _ = flow()
     let ok = runSignIn()
     check(ok == nil, "the whole flow signs in (\(ok.map { "\($0)" } ?? "ok"))")
+    checkEqual(StubServer.seen.compactMap { $0.0.httpMethod == "POST" ? $0.0.url?.path : nil },
+               ["/adfs/ls", "/adfs/preset", "/adfs/mfa", "/saml"],
+               "code page first: no biometric, method choice or enrollment steps")
     checkEqual(lastSignInHost, "vpn.example", "remembers the sign-in page's host (kept open by IP Guard)")
     checkEqual(lastUnreachableHost, nil, "nothing was unreachable")
     let handoff = StubServer.seen.last?.0.url
