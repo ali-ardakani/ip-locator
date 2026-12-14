@@ -64,6 +64,23 @@ private let loginPage = """
 """
 private let presetPage = #"<form id="presetForm" action="/adfs/preset"><input type="hidden" name="useragent"><input name="userlanguage"></form>"#
 private let codePage = #"<form id="IdentificationForm" action="/adfs/mfa"><input name="totp" type="text"><input type="hidden" name="ctx" value="a&#x2F;b"></form>"#
+/// Digikala's ADFS opening a biometric sign-in first, its method choice, and the biometric enrollment offer
+/// after the code.
+private let biometricPage = """
+<title>Multi Factor Authentication</title><form id="options" method="post" action="/adfs/options"><input name="AuthMethod" type="hidden"></form>
+<form id="refreshbiometricForm" method="post" action="/adfs/bio"><input type="hidden" name="Context" value="ctx1">
+<input type="hidden" name="selectedlink" value=""></form><p>To login with your biometric device, click "Sign In"</p>
+"""
+private let choosePage = """
+<form id="ChooseMethodForm" method="post" action="/adfs/choose"><input type="hidden" name="Context" value="ctx2">
+<input type="radio" name="selectedradio" value="1"><input type="hidden" name="selected" value="">
+<input type="submit" name="Continue" value="Send Code"></form>
+"""
+private let enrollPage = """
+<form id="enrollbiometricsForm" method="post" action="/adfs/enroll"><input type="hidden" name="Context" value="ctx3">
+<input type="hidden" name="AuthMethod" value="Biometric"><input type="hidden" name="jserror" value="">
+<input type="hidden" name="publicKey" value="pk"><input type="submit" name="register" value="Register"></form>
+"""
 private let samlPage = """
 <script>document.cookie="webvpnlogin=" + "1";</script>
 <form name="hiddenform" action="https://vpn.example/saml"><input type="hidden" name="SAMLResponse" value="PHNhbWw+"></form>
@@ -86,7 +103,8 @@ func runADFSTests() {
     let code = totp(secret: secret, time: now)
 
     /// The whole ADFS flow; `rejectPassword` / `rejectCode` / `handoffStatus` make it fail on purpose.
-    func flow(rejectPassword: Bool = false, rejectCode: Bool = false, handoffStatus: Int = 200) -> StubServer.Reply.Type {
+    func flow(rejectPassword: Bool = false, rejectCode: Bool = false, handoffStatus: Int = 200,
+              biometricFirst: Bool = false, offerEnrollment: Bool = false) -> StubServer.Reply.Type {
         StubServer.seen = []
         StubServer.handler = { req, body in
             let url = req.url!.absoluteString, f = formValues(body)
@@ -101,10 +119,23 @@ func runADFSTests() {
                 return cookieHeader(req).contains("MSISAuth=abc") ? .init(body: presetPage) : .init(status: 401)
             case ("POST", "/adfs/preset"):
                 guard f["userlanguage"] == "en-US", f["useragent"]?.hasPrefix("Mozilla/5.0") == true else { return .init(status: 400) }
+                return .init(body: biometricFirst ? biometricPage : codePage)
+            case ("POST", "/adfs/options"):
+                return .init(status: 400)  // never used
+            case ("POST", "/adfs/bio"):
+                guard f["selectedlink"] == "3", f["Context"] == "ctx1" else { return .init(status: 400) }
+                return .init(body: choosePage)
+            case ("POST", "/adfs/choose"):
+                guard f["selectedradio"] == "0", f["selected"] == "0", f["Continue"] == "Send Code", f["Context"] == "ctx2"
+                else { return .init(status: 400) }
                 return .init(body: codePage)
+            case ("POST", "/adfs/enroll"):
+                guard f == ["Context": "ctx3", "AuthMethod": "Biometric", "jserror": "", "selected": "1", "cancel": "Cancel"]
+                else { return .init(status: 400) }
+                return .init(body: samlPage)
             case ("POST", "/adfs/mfa"):
                 if rejectCode || f["totp"] != code { return .init(body: codePage) }
-                return .init(body: samlPage)
+                return .init(body: offerEnrollment ? enrollPage : samlPage)
             case ("POST", "/saml"):
                 guard cookieHeader(req).contains("webvpnlogin=1"), f["SAMLResponse"] == "PHNhbWw+" else { return .init(status: 400) }
                 return .init(headers: ["Set-Cookie": "acSamlv2Token=TOK%2Fen; Path=/"], body: "<html>done</html>")
@@ -164,6 +195,15 @@ func runADFSTests() {
                "ADFS rejected the verification code; check the 2FA secret in Settings → VPN and the Mac clock",
                "rejected code fails after one retry")
     checkEqual(lastSleeps, 1, "waits once for the next 30-second code")
+
+    // Biometric first: "Sign in another way", the authenticator app, the code; the biometric form is never
+    // signed in with, and the enrollment offer afterwards is cancelled.
+    _ = flow(biometricFirst: true, offerEnrollment: true)
+    let bio = runSignIn()
+    check(bio == nil, "biometric first: switches to the code and signs in (\(bio.map { "\($0)" } ?? "ok"))")
+    checkEqual(StubServer.seen.compactMap { $0.0.httpMethod == "POST" ? $0.0.url?.path : nil },
+               ["/adfs/ls", "/adfs/preset", "/adfs/bio", "/adfs/choose", "/adfs/mfa", "/adfs/enroll", "/saml"],
+               "skip biometric, choose the app, send the code, cancel enrollment")
 
     _ = flow(handoffStatus: 500)
     checkEqual((runSignIn() as? ADFSError)?.description, "openconnect refused the login token (HTTP 500)", "handoff refused")
