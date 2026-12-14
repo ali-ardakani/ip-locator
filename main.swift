@@ -280,35 +280,57 @@ final class Throughput {
 /// reachable while the internet is blocked, so the guard can still see which IP the Mac has.
 let lookupHosts = "ifconfig.me ipinfo.io api.ipapi.is ip-api.com"
 
-/// Proxy and tunnel VPN clients. The servers they are connected to stay reachable while the internet
-/// is blocked, so the VPN can come back (v2rayN runs xray, or sing-box for its TUN mode).
-let vpnCores = ["xray", "v2ray", "sing-box", "mihomo", "clash", "hysteria", "tuic", "naive", "trojan",
-                "sslocal", "ss-local", "brook", "tun2socks", "Hiddify", "HiddifyCli", "v2box", "openvpn", "wireguard-go"]
+/// Whether each extension bundle seen is a VPN (its Info.plist read once).
+private var vpnBundleCache: [String: Bool] = [:]
+private let vpnBundleLock = NSLock()
 
-/// Remote addresses the VPN client processes are connected (or connecting) to right now.
-func vpnServerAddresses() -> [String] {
+/// Programs running now that are VPN clients, by process id: any app's VPN extension (macOS Network
+/// Extension: packet tunnel or app proxy, as an app extension or a system extension), or a VPN core known
+/// by name. Their servers stay reachable while the internet is blocked, so any VPN can connect.
+func vpnProcessIDs() -> [Int32] {
+    var pids = [Int32](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 256)
+    let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<Int32>.size)))
+    var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    var out: [Int32] = []
+    for pid in pids.prefix(max(0, min(count, pids.count))) where pid > 0 {
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
+        let exe = String(cString: path)
+        if isVPNCore(executable: exe) { out.append(pid); continue }
+        guard let bundle = extensionBundle(ofExecutable: exe) else { continue }
+        vpnBundleLock.lock()
+        let known = vpnBundleCache[bundle]
+        vpnBundleLock.unlock()
+        let isVPN = known ?? {
+            let plist = NSDictionary(contentsOfFile: bundle + "/Contents/Info.plist") as? [String: Any] ?? [:]
+            let v = isVPNExtension(infoPlist: plist)
+            vpnBundleLock.lock(); vpnBundleCache[bundle] = v; vpnBundleLock.unlock()
+            return v
+        }()
+        if isVPN { out.append(pid) }
+    }
+    return out
+}
+
+/// Remote addresses those programs are connected (or connecting) to right now. Through the firewall helper,
+/// as root, when it is installed: VPN extensions and TUN-mode cores often run as root, and lsof shows a user
+/// only their own processes. Otherwise lsof as this user.
+func vpnServerAddresses(pids: [Int32]) -> [String] {
+    guard !pids.isEmpty else { return [] }
+    let ids = pids.map(String.init)
+    if helperUpToDate() {
+        let r = runHelper(["connections"] + ids)
+        if r.ok { return lsofRemoteAddresses(r.out) }
+    }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-    p.arguments = ["-nP", "-i", "-a"] + vpnCores.flatMap { ["-c", $0] } + ["-F", "n"]
+    p.arguments = ["-nP", "-i", "-a", "-p", ids.joined(separator: ","), "-F", "n"]
     let pipe = Pipe()
     p.standardOutput = pipe
     p.standardError = FileHandle.nullDevice
     guard (try? p.run()) != nil else { return [] }
     let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     p.waitUntilExit()
-    var addrs: [String] = []
-    for line in out.split(separator: "\n") where line.hasPrefix("n") && line.contains("->") {
-        guard let remote = line.components(separatedBy: "->").last else { continue }  // "1.2.3.4:443" or "[::1]:443"
-        var host = remote
-        if host.hasPrefix("["), let end = host.firstIndex(of: "]") {
-            host = String(host[host.index(after: host.startIndex)..<end])
-        } else if let colon = host.lastIndex(of: ":") {
-            host = String(host[..<colon])
-        }
-        guard isIPLiteral(host), !host.hasPrefix("127."), host != "::1", !host.lowercased().hasPrefix("fe80") else { continue }
-        if !addrs.contains(host) { addrs.append(host) }
-    }
-    return addrs
+    return lsofRemoteAddresses(out)
 }
 
 /// How the Mac is connected right now: interfaces with their IPv4 addresses, and the system proxy.
@@ -634,17 +656,32 @@ func glog(_ line: String) {
 
 /// Like resolveAddresses, but a host name that does not resolve right now (a new Wi-Fi without DNS yet)
 /// falls back to the addresses it had last time, so it is never silently left out of the block.
-func resolveWithCache(_ text: String) -> [String] {
+func resolveWithCache(_ text: String, wait: TimeInterval = 1.5) -> [String] {
     let d = UserDefaults.standard
     var cache = d.dictionary(forKey: "resolvedHosts") as? [String: [String]] ?? [:]
+    let items = text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
+    func isName(_ item: String) -> Bool { !(item.contains("/") || isIPLiteral(item)) }
+    // All names at once, waiting `wait` at most: a VPN tunnel that is up but not yet through (its server still
+    // blocked) swallows DNS, and the block must not wait for every lookup to time out one after another.
+    var answers: [String: [String]] = [:]
+    let lock = NSLock(), group = DispatchGroup()
+    for name in Set(items.filter(isName)) {
+        group.enter()
+        DispatchQueue.global().async {
+            let addrs = resolveAddresses(name)
+            lock.lock(); answers[name] = addrs; lock.unlock()
+            group.leave()
+        }
+    }
+    _ = group.wait(timeout: .now() + wait)
+    lock.lock(); let got = answers; lock.unlock()
     var out: [String] = []
-    for item in text.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init) {
-        var addrs = resolveAddresses(item)
-        let isName = !(item.contains("/") || isIPLiteral(item))
-        if isName {
+    for item in items {
+        var addrs = isName(item) ? got[item] ?? [] : [item]
+        if isName(item) {
             if addrs.isEmpty {
                 addrs = cache[item] ?? []
-                glog("resolve \(item): failed, using cached \(addrs)")
+                glog("resolve \(item): \(got[item] == nil ? "no answer in time" : "failed"), using cached \(addrs)")
             } else {
                 cache[item] = addrs
             }
@@ -936,6 +973,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     }
     var blocked = false
     var needsReapply = false
+    /// The block drops new connections (a VPN program is running) instead of refusing them.
+    var blockDrops = false
     /// "IP Guard": a pill button like the VPN one, turns protection while the IP is in Iran on and off.
     let guardButton = NSButton(title: "", target: nil, action: nil)
 
@@ -966,6 +1005,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         buildPanel()
         applyMode()
         refresh(force: true)
+        // An update brought a newer firewall helper (new rules or commands): install it now, once, rather
+        // than blocking with the old one until the shield is turned off and on.
+        if blockInIran, blockMode == "all", FileManager.default.fileExists(atPath: helperPath), !helperUpToDate() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                glog("firewall helper out of date: installing this version's")
+                if let err = installHelper(), !err.isEmpty { self.alert("Could not update the firewall helper", err) }
+                self.needsReapply = true
+                self.refresh(force: true)
+            }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
         lastSignature = networkSignature()
         // The path monitor only asks for a fresh check. It must not pause the internet: turning the
@@ -991,7 +1040,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             // Changes the path monitor does not report, like a VPN app switching the system proxy.
             let sig = networkSignature()
             if sig != self.lastSignature { self.networkChanged() }
-            // Learn the VPN servers: every 3 s while blocked (a reconnecting VPN may pick another), else every 15 s.
+            // Learn the VPN servers: every second while blocked (a VPN connecting waits on it), else every 15 s.
             self.learnTick += 1
             if self.blockInIran, self.blocked || self.learnTick % 15 == 0 { self.learnServers() }
         }
@@ -2244,19 +2293,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         // One at a time, in order: a slow "block" must never land after a later "unblock".
         let previous = helperChain
         let vpnHosts = vpnHostsToKeepOpen(server: vpnServer, signInHost: defaults.string(forKey: "vpnSignInHost"))
-        let allow = [vpnHosts, lookupHosts, allowedAddresses, learnedServers.joined(separator: " ")].joined(separator: " ")
-        let job = Task.detached { () -> (Bool, [String], [String]) in
+        let learnedAtStart = learnedServers
+        let allow = [vpnHosts, lookupHosts, allowedAddresses, learnedAtStart.joined(separator: " ")].joined(separator: " ")
+        let job = Task.detached { () -> (Bool, [String], [String], Bool) in
             _ = await previous?.value
-            guard on else { return (runHelper(["unblock"]).ok, [], []) }
-            let now = vpnServerAddresses()
+            guard on else { return (runHelper(["unblock"]).ok, [], [], false) }
+            let vpns = vpnProcessIDs()
+            let now = vpnServerAddresses(pids: vpns)
             let addrs = resolveWithCache(allow) + now + vpnExcludedHosts(routes: routeTable())
-            return (runHelper(["block"] + addrs).ok, now, addrs)
+            // While a VPN program runs, new connections are dropped instead of refused: a VPN connecting to a
+            // server not yet known waits (SYN sent) long enough to be seen, and its next try gets through.
+            let drop = !vpns.isEmpty && helperUpToDate()  // an older helper has no --drop
+            return (runHelper(["block"] + (drop ? ["--drop"] : []) + addrs).ok, now, addrs, drop)
         }
         helperChain = Task { await job.value.0 }
-        let (ok, seen, addrs) = await job.value
-        glog(on ? "block ok=\(ok) open=\(addrs)" : "unblock ok=\(ok)")
+        let (ok, seen, addrs, drop) = await job.value
+        glog(on ? "block ok=\(ok)\(drop ? " drop" : "") open=\(addrs)" : "unblock ok=\(ok)")
         remember(seen)
-        if ok { blocked = on; needsReapply = false; lastApplied = Date(); if !on { vpnOnly = false } }
+        if ok { blocked = on; blockDrops = on && drop; needsReapply = false; lastApplied = Date(); if !on { vpnOnly = false } }
+        // Servers learned (and opened) while this block was being built are not in it: open them again.
+        let missed = learnedServers.filter { !learnedAtStart.contains($0) && !addrs.contains($0) }
+        if ok, on, !missed.isEmpty { openNow(missed) }
         render()
         return ok
     }
@@ -2281,8 +2338,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     func learnServers() {
         DispatchQueue.global().async {
-            let found = vpnServerAddresses()
-            DispatchQueue.main.async { self.remember(found) }
+            let vpns = vpnProcessIDs()
+            let found = vpnServerAddresses(pids: vpns)
+            let wantDrop = !vpns.isEmpty && helperUpToDate()  // as setBlocked decides
+            DispatchQueue.main.async {
+                self.remember(found)
+                // A VPN app started or quit while blocked: apply the block again, dropping or refusing.
+                if self.blocked, self.blockDrops != wantDrop {
+                    self.needsReapply = true
+                    self.refresh(force: true)
+                }
+            }
         }
     }
 
@@ -2291,11 +2357,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         let new = found.filter { !list.contains($0) }
         guard !new.isEmpty else { return }
         list.append(contentsOf: new)
-        if list.count > 40 { list.removeFirst(list.count - 40) }
+        if list.count > 100 { list.removeFirst(list.count - 100) }
         learnedServers = list
-        if blocked {
-            needsReapply = true
-            refresh(force: true)
+        if blocked { openNow(new) }
+    }
+
+    /// Opens VPN servers in the running block at once: added to its table, without rebuilding the rules
+    /// (no DNS, open connections kept), so a VPN app connecting while blocked gets through on its next try.
+    func openNow(_ addrs: [String]) {
+        guard helperUpToDate() else { needsReapply = true; refresh(force: true); return }
+        DispatchQueue.global().async {
+            let r = runHelper(["allow"] + addrs)
+            glog("allow ok=\(r.ok) \(addrs)")
+            if !r.ok { DispatchQueue.main.async { self.needsReapply = true; self.refresh(force: true) } }
         }
     }
 
