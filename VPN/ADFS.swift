@@ -75,6 +75,25 @@ func scriptCookies(_ html: String) -> [(String, String)] {
     }
 }
 
+/// What a page is, for the log when ADFS shows something unexpected: where it is (no query, which can hold
+/// tokens), its title, its forms (only their ids) and its visible text, shortened. Never field values.
+func pageSummary(_ html: String, url: URL, forms: [String: HTMLForm]) -> String {
+    func strip(_ s: String, _ pattern: String) -> String {
+        s.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
+    }
+    func clean(_ s: String) -> String {
+        decodeEntities(strip(s, #"<[^>]*>"#)).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+    let title = html.range(of: #"(?is)<title[^>]*>.*?</title>"#, options: .regularExpression).map { clean(String(html[$0])) } ?? ""
+    var body = html
+    for tag in ["script", "style", "noscript", "head"] { body = strip(body, "(?s)<\(tag)\\b.*?</\(tag)>") }
+    var text = clean(body)
+    if text.count > 800 { text = String(text.prefix(800)) + "…" }
+    let path = (url.host ?? "?") + url.path
+    return "\(path), title \"\(title)\", forms [\(forms.keys.sorted().joined(separator: ", "))], text \"\(text)\""
+}
+
 struct DKCredentials {
     var username: String
     var password: String
@@ -82,13 +101,13 @@ struct DKCredentials {
 }
 
 enum ADFSError: Error, CustomStringConvertible {
-    case noLoginForm(String), badPassword, noCodePage, badCode, noSAML, noToken, tokenRefused(Int)
+    case noLoginForm(String), badPassword, noCodePage(String), badCode, noSAML, noToken, tokenRefused(Int)
 
     var description: String {
         switch self {
         case .noLoginForm(let host): return "no ADFS login form at \(host)"
         case .badPassword: return "ADFS rejected the username or password. If your password changed, enter it again in Settings → VPN."
-        case .noCodePage: return "the verification code page did not appear"
+        case .noCodePage(let page): return "the verification code page did not appear; ADFS showed instead: \(page)"
         case .badCode: return "ADFS rejected the verification code; check the 2FA secret in Settings → VPN and the Mac clock"
         case .noSAML: return "ADFS did not return a SAML response"
         case .noToken: return "the VPN server did not issue a login token"
@@ -114,6 +133,8 @@ final class ADFSSignIn: NSObject, URLSessionTaskDelegate {
     private(set) var unreachableHost: String?
     private var html = ""
     private var forms: [String: HTMLForm] = [:]
+    /// The MFA pages passed on the way to the code page, for the log when it does not appear.
+    private var methodsNote = ""
 
     init(credentials: DKCredentials, session config: URLSessionConfiguration = .ephemeral,
          clock: @escaping () -> Date = Date.init,
@@ -193,6 +214,36 @@ final class ADFSSignIn: NSObject, URLSessionTaskDelegate {
         }
     }
 
+    /// Digikala's ADFS (dsso.digikala.com) may open a biometric sign-in first. Never use it: "Sign in another way"
+    /// (refreshbiometricForm, selectedlink 3), then the authenticator app (ChooseMethodForm, option 0), which
+    /// opens the code page.
+    private func switchToCodeMethod() async throws {
+        if forms["refreshbiometricForm"] != nil {
+            methodsNote += "; skipped the biometric sign-in"
+            try await submit("refreshbiometricForm", ["selectedlink": "3"])
+            try await followAutoForms()
+        }
+        if forms["ChooseMethodForm"] != nil {
+            methodsNote += "; chose the authenticator app"
+            try await submit("ChooseMethodForm", ["selectedradio": "0", "selected": "0", "Continue": "Send Code"])
+            try await followAutoForms()
+        }
+    }
+
+    /// After the code ADFS may offer to register a biometric device (enrollbiometricsForm): press Cancel,
+    /// sending only what Cancel sends, so nothing is registered.
+    private func skipBiometricEnrollment() async throws {
+        for _ in 0..<2 {
+            guard let f = forms["enrollbiometricsForm"] else { return }
+            var fields = f.fields.filter { ["Context", "AuthMethod", "jserror"].contains($0.key) }
+            fields["selected"] = "1"
+            fields["cancel"] = "Cancel"
+            let target = URL(string: f.action.isEmpty ? url.absoluteString : f.action, relativeTo: url)?.absoluteURL ?? url
+            try await load(target, form: fields)
+            try await followAutoForms()
+        }
+    }
+
     private var samlForm: String? { forms.first { $0.value.fields["SAMLResponse"] != nil }?.key }
 
     // MARK: The sign-in
@@ -205,7 +256,10 @@ final class ADFSSignIn: NSObject, URLSessionTaskDelegate {
                                        "AuthMethod": "FormsAuthentication"])
         if forms["loginForm"] != nil { throw ADFSError.badPassword }
         try await followAutoForms()
-        guard forms["IdentificationForm"] != nil else { throw ADFSError.noCodePage }
+        if forms["IdentificationForm"] == nil { try await switchToCodeMethod() }
+        guard forms["IdentificationForm"] != nil else {
+            throw ADFSError.noCodePage(pageSummary(html, url: url, forms: forms) + methodsNote)
+        }
         for attempt in 0..<2 {
             try await submit("IdentificationForm", ["totp": totp(secret: credentials.totpSecret, time: clock()),
                                                     "continueButton": "Sign In"])
@@ -216,6 +270,7 @@ final class ADFSSignIn: NSObject, URLSessionTaskDelegate {
             await sleep(TimeInterval(30 - t % 30 + 1))
         }
         try await followAutoForms()
+        try await skipBiometricEnrollment()
         guard samlForm != nil else { throw ADFSError.noSAML }
         while let id = samlForm {
             for (name, value) in scriptCookies(html) {
