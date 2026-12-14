@@ -64,7 +64,7 @@ private let loginPage = """
 """
 private let presetPage = #"<form id="presetForm" action="/adfs/preset"><input type="hidden" name="useragent"><input name="userlanguage"></form>"#
 private let codePage = #"<form id="IdentificationForm" action="/adfs/mfa"><input name="totp" type="text"><input type="hidden" name="ctx" value="a&#x2F;b"></form>"#
-/// Digikala's ADFS opening a biometric sign-in first, its method choice, and the biometric enrollment offer
+/// An ADFS server opening a biometric sign-in first, its method choice, and the biometric enrollment offer
 /// after the code.
 private let biometricPage = """
 <title>Multi Factor Authentication</title><form id="options" method="post" action="/adfs/options"><input name="AuthMethod" type="hidden"></form>

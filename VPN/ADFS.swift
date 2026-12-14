@@ -214,7 +214,7 @@ final class ADFSSignIn: NSObject, URLSessionTaskDelegate {
         }
     }
 
-    /// Digikala's ADFS (dsso.digikala.com) may open a biometric sign-in first. Never use it: "Sign in another way"
+    /// Some ADFS servers open a biometric sign-in first. Never use it: "Sign in another way"
     /// (refreshbiometricForm, selectedlink 3), then the authenticator app (ChooseMethodForm, option 0), which
     /// opens the code page.
     private func switchToCodeMethod() async throws {
