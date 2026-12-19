@@ -641,9 +641,11 @@ func isIPLiteral(_ s: String) -> Bool {
     return inet_pton(AF_INET, s, &a4) == 1 || inet_pton(AF_INET6, s, &a6) == 1
 }
 
-/// What IP Guard decides and why, for when something goes wrong: ~/Library/Logs/IP Guard.log
+/// What IP Guard decides and why, for when something goes wrong: ~/Library/Logs/IP Guard.log.
+/// Only in debug mode (Settings → General): a check every few seconds would otherwise keep writing to the disk.
 let guardLog = NSHomeDirectory() + "/Library/Logs/IP Guard.log"
 func glog(_ line: String) {
+    guard UserDefaults.standard.bool(forKey: "debugLog") else { return }
     let stamp = ISO8601DateFormatter().string(from: Date())
     guard let data = "[\(stamp)] \(line)\n".data(using: .utf8) else { return }
     let fm = FileManager.default
@@ -848,6 +850,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         set { defaults.set(newValue, forKey: "vpnAutoReconnect") }
     }
     let dkLog = NSHomeDirectory() + "/Library/Logs/IP Guard - VPN.log"
+    /// With debug mode off, the VPN log is not written: the last sign-in's output stays here instead,
+    /// for the error shown on the button.
+    var dkMemLog = ""
     /// VPN server ("host", "host:port" or a URL), the button's name, and whether it uses 2FA (Settings → VPN).
     var vpnServer: String {
         get { defaults.string(forKey: "vpnServer") ?? "" }
@@ -894,6 +899,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         get { defaults.object(forKey: "showInDock") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "showInDock") }
     }
+    /// Debug mode: write ~/Library/Logs/IP Guard.log (Guard's decisions) and IP Guard - VPN.log (the VPN's output).
+    /// Off by default, to spare the disk.
+    var debugCheckbox: NSButton?
+    var debugLog: Bool {
+        get { defaults.bool(forKey: "debugLog") }
+        set { defaults.set(newValue, forKey: "debugLog") }
+    }
+
     var alwaysShowIcon: Bool {
         get { defaults.bool(forKey: "alwaysShowIcon") }
         set { defaults.set(newValue, forKey: "alwaysShowIcon") }
@@ -1433,6 +1446,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                                 target: self, action: #selector(showInDockChanged(_:)))
             dock.state = showInDock ? .on : .off
 
+            let debug = NSButton(checkboxWithTitle: "Debug mode: write the Guard and VPN logs to the Logs folder",
+                                 target: self, action: #selector(debugLogChanged(_:)))
+            debug.state = debugLog ? .on : .off
+            debugCheckbox = debug
+
             let reset = NSButton(title: "Reset Everything…", target: self, action: #selector(resetEverything))
 
             let look = NSSegmentedControl(labels: ["System", "Light", "Dark"], trackingMode: .selectOne,
@@ -1484,6 +1502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                 [label("Dock:"), dock],
                 [label("Menu bar:"), icon],
                 [label("Appearance:"), look],
+                [label("Log:"), debug],
                 [label("Start over:"), reset],
             ])
             let guardGrid = makeGrid([
@@ -1769,6 +1788,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     @objc func startModeChanged(_ s: NSPopUpButton) { startMode = startModes[max(0, s.indexOfSelectedItem)] }
     @objc func alwaysIconChanged(_ b: NSButton) { alwaysShowIcon = b.state == .on; applyMode() }
+    @objc func debugLogChanged(_ b: NSButton) {
+        debugLog = b.state == .on
+        if debugLog { glog("debug mode on") }
+    }
 
     /// Removes everything IP Guard keeps: settings, the VPN's secrets, logs, and the helpers it installed (as root,
     /// so macOS asks for the password). The VPN disconnects, the internet is unblocked, and the app quits: like
@@ -1938,12 +1961,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
 
     func dkLogLine(_ line: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
-        guard let data = "[\(stamp)] \(line)\n".data(using: .utf8) else { return }
+        let entry = "[\(stamp)] \(line)\n"
+        guard debugLog else { dkMemLog += entry; return }
+        guard let data = entry.data(using: .utf8) else { return }
         if !FileManager.default.fileExists(atPath: dkLog) { FileManager.default.createFile(atPath: dkLog, contents: nil) }
         if let h = FileHandle(forWritingAtPath: dkLog) { h.seekToEndOfFile(); h.write(data); h.closeFile() }
     }
 
     @objc func dkShowLog() {
+        guard debugLog else {
+            let a = NSAlert()
+            a.messageText = "The VPN log is off"
+            a.informativeText = "Logs are written only in debug mode. Turn it on, then connect again: "
+                + "the VPN's output goes to IP Guard - VPN.log in your Logs folder."
+            a.addButton(withTitle: "Turn On Debug Mode")
+            a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn { debugLog = true; debugCheckbox?.state = .on; glog("debug mode on") }
+            return
+        }
         if !FileManager.default.fileExists(atPath: dkLog) { FileManager.default.createFile(atPath: dkLog, contents: nil) }
         NSWorkspace.shared.open(URL(fileURLWithPath: dkLog))
     }
@@ -1953,9 +1989,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     /// `freshLog` false (a reconnect) keeps the log, so it still shows why the VPN dropped.
     func dkConnect(freshLog: Bool = true) {
         guard let setup = vpnSetup() else { openVPNSettings(); return }
-        if freshLog || !FileManager.default.fileExists(atPath: dkLog) { FileManager.default.createFile(atPath: dkLog, contents: nil) }
-        let fd = open(dkLog, O_WRONLY | O_APPEND)  // openconnect (as root) appends to the same log
-        let log = fd >= 0 ? FileHandle(fileDescriptor: fd, closeOnDealloc: true) : FileHandle.nullDevice
+        if freshLog { dkMemLog = "" }
+        // Debug mode: the sign-in's output goes to the VPN log. Otherwise it is read into memory, never to the disk.
+        var log: Any = FileHandle.nullDevice
+        var memOutput: Pipe?
+        if debugLog {
+            if freshLog || !FileManager.default.fileExists(atPath: dkLog) { FileManager.default.createFile(atPath: dkLog, contents: nil) }
+            let fd = open(dkLog, O_WRONLY | O_APPEND)  // openconnect (as root) appends to the same log
+            if fd >= 0 { log = FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
+        } else {
+            let pipe = Pipe()
+            memOutput = pipe
+            log = pipe
+        }
+        // Read it while the sign-in runs, so a full pipe never stalls openconnect.
+        let memRead = DispatchSemaphore(value: 0)
+        var memText = ""
+        if let memOutput {
+            DispatchQueue.global().async {
+                memText = String(decoding: memOutput.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                memRead.signal()
+            }
+        }
         // The 2FA secret goes to openconnect in a file only this user can read, gone when it exits.
         var tokenFile: String?
         if let secret = setup.secret {
@@ -1981,9 +2036,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             if let tokenFile { try? FileManager.default.removeItem(atPath: tokenFile) }
             if let credentials { try? FileManager.default.removeItem(atPath: credentials) }
             let out = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            DispatchQueue.main.async { self?.dkAuthenticated(proc, out) }
+            if memOutput != nil { _ = memRead.wait(timeout: .now() + 2) }
+            let mem = memText
+            DispatchQueue.main.async {
+                self?.dkMemLog += mem
+                self?.dkAuthenticated(proc, out)
+            }
         }
         do { try p.run() } catch {
+            try? memOutput?.fileHandleForWriting.close()  // ends the reader above
             if let tokenFile { try? FileManager.default.removeItem(atPath: tokenFile) }
             if let credentials { try? FileManager.default.removeItem(atPath: credentials) }
             dkError = "Cannot run openconnect: \(error.localizedDescription)"
@@ -2011,7 +2072,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         c.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         c.arguments = ["-n", DKPaths.helper, "connect", auth.fingerprint, auth.connectURL] + (auth.resolve.map { [$0] } ?? [])
         let input = Pipe()
-        let fd = open(dkLog, O_WRONLY | O_APPEND)
+        // openconnect keeps this after it detaches, for as long as the VPN runs: the log file in debug mode,
+        // otherwise nothing (never a pipe, which would break once the app quits).
+        let fd = debugLog ? open(dkLog, O_WRONLY | O_APPEND) : -1
         let log = fd >= 0 ? FileHandle(fileDescriptor: fd, closeOnDealloc: true) : FileHandle.nullDevice
         c.standardInput = input
         c.standardOutput = log
@@ -2037,12 +2100,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             setDK(rootOC ? (vpnInterfaceUp() ? .connected : .connecting) : .off)
             return
         }
-        dkFailedFromLog("the VPN helper exited with code \(p.terminationStatus)")
+        dkFailedFromLog("the VPN helper exited with code \(p.terminationStatus)", signIn: false)
     }
 
     /// The most useful error from the log, shown on the button.
-    func dkFailedFromLog(_ fallback: String) {
-        let text = (try? String(contentsOfFile: dkLog, encoding: .utf8)) ?? ""
+    /// Without debug mode only the sign-in's output is known: a failure after it says how to see more.
+    func dkFailedFromLog(_ fallback: String, signIn: Bool = true) {
+        guard debugLog || signIn else {
+            dkError = fallback + ". Turn on debug mode (Settings → General) and connect again to log why"
+            setDK(.failed)
+            return
+        }
+        let text = debugLog ? (try? String(contentsOfFile: dkLog, encoding: .utf8)) ?? "" : dkMemLog
         dkError = signInFailureMessage(log: lastSignInAttempt(text), fallback: fallback)
         setDK(.failed)
     }
@@ -2058,12 +2127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                 return
             }
             // openconnect runs as root: the helper stops it (Touch ID was already asked).
-            let rc = run("/bin/sh", ["-c", "/usr/bin/sudo -n \"$0\" disconnect >>\"$1\" 2>&1", DKPaths.helper, self.dkLog])
+            let rc = run("/bin/sh", ["-c", "/usr/bin/sudo -n \"$0\" disconnect >>\"$1\" 2>&1", DKPaths.helper,
+                                     self.debugLog ? self.dkLog : "/dev/null"])
             let still = processRunning("openconnect", user: "root")
             DispatchQueue.main.async {
                 self.dkLogLine("disconnect: helper exit \(rc)\(still ? ", openconnect still running" : "")")
                 if still {
-                    self.dkError = "Could not disconnect (helper exit \(rc)). See the log."
+                    self.dkError = "Could not disconnect (helper exit \(rc))." + (self.debugLog ? " See the log." : "")
                     self.dkState = .connected
                     self.setDK(.failed)
                     self.renderDK()
@@ -2414,9 +2484,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         if !names.isEmpty { notify("Your IP is in Iran: closed \(names.joined(separator: ", ")).") }
     }
 
-    func showBlocked() {
-        show(.systemRed, flag: "⛔", title: "Internet blocked · Iran IP",
-             sub: "Turn on your VPN" + (lastIP.map { " · \($0)" } ?? ""))
+    /// Blocked. "Iran IP" only with an IP this check found: a check that got no IP (the connection is down,
+    /// or only Iran's DNS filter answered) says what it knows, never an old IP.
+    func showBlocked(ip: String?, iranNetwork: Bool) {
+        if let ip {
+            show(.systemRed, flag: "⛔", title: "Internet blocked · Iran IP", sub: "Turn on your VPN · \(ip)")
+        } else if iranNetwork {
+            show(.systemRed, flag: "⛔", title: "Internet blocked · Iranian network", sub: "No IP found · turn on your VPN")
+        } else {
+            show(.systemRed, flag: "⛔", title: "Internet blocked · no answer", sub: "No connection, or the VPN is not through yet")
+        }
     }
 
     // MARK: Data
@@ -2456,8 +2533,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
             }
             var answer = foundIP == nil ? nil : geo
             // The lookup services are filtered in Iran, so on an Iranian network without a VPN nothing answers.
-            // Then look for Iran's DNS filter: filtered sites resolve to its own 10.10.34.x addresses.
-            if answer == nil, await Task.detached(operation: { iranianDNSFilter() }).value {
+            // Then look for Iran's DNS filter: filtered sites resolve to its own 10.10.34.x addresses. Only with a
+            // Wi-Fi or Ethernet network: without one, an answer the Mac still has cached is not about any network.
+            // It tells where the network is, not the IP: with no IP found, the window says so instead of "Iran IP".
+            let noIP = foundIP == nil
+            var iranNetwork = false
+            if answer == nil, !physicalNetworkKey(networkSignature()).isEmpty,
+               await Task.detached(operation: { iranianDNSFilter() }).value {
+                iranNetwork = true
                 glog("lookups failed, Iran's DNS filter seen: the network is in Iran")
                 answer = Geo(ip: foundIP ?? "IP unknown", countryCode: "IR", country: "Iran", city: "", isp: "filtered network")
             }
@@ -2466,7 +2549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                 if blocked {
                     glog("check failed while blocked (holding=\(holding))")
                     if needsReapply || Date().timeIntervalSince(lastApplied) > 10 { await setBlocked(true) }
-                    if holding { showHolding(); retrySoon() } else { showBlocked() }
+                    if holding { showHolding(); retrySoon() } else { showBlocked(ip: nil, iranNetwork: false) }
                     return
                 }
                 if appsBlocked { quitBlockedApps() }  // no answer is not proof of leaving Iran
@@ -2518,7 +2601,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                 // Close the apps first, then let the rest of the Mac back online.
                 if appsBlocked { quitBlockedApps() } else { setAppsBlocked(true) }
                 if blocked, await setBlocked(false) { holding = false }
-                show(.systemRed, flag: flag(g.countryCode), title: place, sub: "\(g.ip)\(isp) · \(tunnel)\(closedNote)")
+                if noIP {
+                    show(.systemRed, flag: "🌐", title: "No internet · Iranian network", sub: "\(tunnel)\(closedNote)")
+                } else {
+                    show(.systemRed, flag: flag(g.countryCode), title: place, sub: "\(g.ip)\(isp) · \(tunnel)\(closedNote)")
+                }
                 return
             }
             if blockInIran && blockMode == "all" && g.countryCode.uppercased() == "IR" {
@@ -2530,12 +2617,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
                         return
                     }
                 }
-                showBlocked()
+                showBlocked(ip: noIP ? nil : g.ip, iranNetwork: iranNetwork)
                 return
             }
             if blocked, await setBlocked(false) { holding = false }
             if appsBlocked { setAppsBlocked(false) }
             // Orange when traffic exits in your home country (not tunneled out), green otherwise.
+            if noIP {
+                show(.systemRed, flag: "🌐", title: "No internet", sub: "\(tunnel) · Iranian network")
+                return
+            }
             let c: NSColor = g.countryCode.uppercased() == homeCountry ? .systemOrange : .systemGreen
             show(c, flag: flag(g.countryCode), title: place, sub: "\(g.ip)\(isp) · \(tunnel)")
         }
