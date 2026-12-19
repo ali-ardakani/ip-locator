@@ -1,6 +1,6 @@
-// Rules (Settings → Rules): addresses blocked always, or blocked unless the Mac is on the trusted network
-// (the company VPN, or the company Wi-Fi). The firewall helper decides and blocks (firewall.sh, rules-run);
-// this is what the app hands it and how it reads the answer.
+// Rules (Settings → Rules): addresses blocked always, blocked unless the Mac is on the trusted network (the
+// company VPN, or the company Wi-Fi), or sent direct, around the VPN. The firewall helper decides, blocks and
+// routes (firewall.sh, rules-run); this is what the app hands it and how it reads the answer.
 import Foundation
 
 struct BlockRule: Codable, Equatable {
@@ -10,6 +10,18 @@ struct BlockRule: Codable, Equatable {
     var always: Bool
     /// Host names, IP addresses and CIDRs, separated by spaces, commas or new lines.
     var targets: String
+    /// true: not blocked but sent direct, around the VPN (`always` then means nothing). Rules saved before
+    /// this existed have none.
+    var direct: Bool? = nil
+
+    var isDirect: Bool { direct == true }
+}
+
+/// What the helper last did for the direct rules: the Wi-Fi or Ethernet the addresses leave through and how
+/// many are routed there. nil while no VPN carries the traffic (everything is direct already).
+struct DirectState: Equatable {
+    var interface: String
+    var count: Int
 }
 
 /// How the helper recognizes the trusted network. A VPN: the default route leaves through a tunnel whose
@@ -37,6 +49,25 @@ mcp-proxy.anthropic.com claude.ai www.claude.ai claude.com www.claude.com platfo
 code.claude.com docs.claude.com support.claude.com
 """
 
+/// Where a country's address ranges are asked for: RIPE's list of what is registered there.
+func countryRangesURL(_ country: String) -> URL {
+    URL(string: "https://stat.ripe.net/data/country-resource-list/data.json?v4_format=prefix&resource=" + country)!
+}
+
+/// The IPv4 and IPv6 ranges in RIPE's answer; nothing when it is not such an answer.
+func countryRanges(fromRIPE data: Data) -> [String] {
+    struct Answer: Decodable {
+        struct Body: Decodable {
+            struct Resources: Decodable { var ipv4: [String]; var ipv6: [String] }
+            var resources: Resources
+        }
+        var data: Body
+    }
+    guard let a = try? JSONDecoder().decode(Answer.self, from: data) else { return [] }
+    let cidr = #"^([0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-f:]*:[0-9a-f:]*/[0-9]{1,3})$"#
+    return (a.data.resources.ipv4 + a.data.resources.ipv6).filter { $0.range(of: cidr, options: .regularExpression) != nil }
+}
+
 /// What a rule's text names: host names (lower case, without "https://", a path, a port or a leading "*."),
 /// IP addresses and CIDRs. Each once, in order.
 func ruleTargets(_ text: String) -> [String] {
@@ -57,6 +88,31 @@ func ruleTargets(_ text: String) -> [String] {
     return out
 }
 
+/// What a direct rule names. `exact`: host names, IP addresses and CIDRs, as `ruleTargets`. `suffixes`: what
+/// was written as "*.example.com" or ".ir", every name under that domain (and the domain itself).
+func directTargets(_ text: String) -> (exact: [String], suffixes: [String]) {
+    var exact: [String] = [], suffixes: [String] = []
+    for raw in text.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace }) {
+        guard let t = ruleTargets(String(raw)).first else { continue }
+        var name = raw.lowercased()
+        if let scheme = name.range(of: "://") { name = String(name[scheme.upperBound...]) }
+        let isName = t.range(of: #"^[a-z0-9.-]*[a-z][a-z0-9.-]*$"#, options: .regularExpression) != nil
+        if isName, name.hasPrefix("*") || name.hasPrefix(".") {
+            if !suffixes.contains(t) { suffixes.append(t) }
+        } else if !exact.contains(t) {
+            exact.append(t)
+        }
+    }
+    return (exact, suffixes)
+}
+
+/// A rule's addresses as they are kept and shown: one each, suffixes of a direct rule as "*.example.com".
+func ruleTargetList(_ text: String, direct: Bool) -> [String] {
+    guard direct else { return ruleTargets(text) }
+    let d = directTargets(text)
+    return d.exact + d.suffixes.map { "*." + $0 }
+}
+
 /// The rules in force as the firewall helper reads them (`rules-set`, on stdin): the trusted network, then one
 /// line per address of every rule that is on. Sorted, so the same rules always give the same text.
 func rulesConfig(rules: [BlockRule], network: TrustedNetwork) -> String {
@@ -65,10 +121,13 @@ func rulesConfig(rules: [BlockRule], network: TrustedNetwork) -> String {
     if fits(network.vpnPrefix, #"^[0-9A-Fa-f.:]{1,40}$"#) { lines.append("vpn \(network.vpnPrefix)") }
     if fits(network.dhcpDomain, #"^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$"#) { lines.append("domain \(network.dhcpDomain)") }
     if fits(network.dhcpServerPrefix, #"^[0-9A-Fa-f.:]{1,40}$"#) { lines.append("server \(network.dhcpServerPrefix)") }
-    let on = rules.filter(\.enabled)
-    let always = Set(on.filter(\.always).flatMap { ruleTargets($0.targets) })
-    let guarded = Set(on.filter { !$0.always }.flatMap { ruleTargets($0.targets) }).subtracting(always)
+    let on = rules.filter(\.enabled), blocking = on.filter { !$0.isDirect }
+    let always = Set(blocking.filter(\.always).flatMap { ruleTargets($0.targets) })
+    let guarded = Set(blocking.filter { !$0.always }.flatMap { ruleTargets($0.targets) }).subtracting(always)
     lines += always.sorted().map { "always \($0)" } + guarded.sorted().map { "guarded \($0)" }
+    let direct = on.filter(\.isDirect).map { directTargets($0.targets) }
+    lines += Set(direct.flatMap(\.exact)).sorted().map { "direct \($0)" }
+    lines += Set(direct.flatMap(\.suffixes)).sorted().map { "suffix \($0)" }
     return lines.joined(separator: "\n") + "\n"
 }
 
@@ -79,11 +138,19 @@ func parseRulesState(_ text: String) -> TrustedInterface? {
     return TrustedInterface(name: parts[2], kind: parts[1])
 }
 
+/// What the helper last did for the direct rules (its direct-state file): "on en0 12" or "idle".
+func parseDirectState(_ text: String) -> DirectState? {
+    let parts = text.split(whereSeparator: \.isWhitespace).map(String.init)
+    guard parts.count == 3, parts[0] == "on", let n = Int(parts[2]) else { return nil }
+    return DirectState(interface: parts[1], count: n)
+}
+
 /// One line for Settings and the menu: what the rules are doing now.
-func rulesSummary(rules: [BlockRule], network: TrustedNetwork, trusted: TrustedInterface?) -> String {
+func rulesSummary(rules: [BlockRule], network: TrustedNetwork, trusted: TrustedInterface?, direct: DirectState? = nil) -> String {
     let on = rules.filter(\.enabled)
     guard !on.isEmpty else { return "No rules are on." }
-    let guarded = on.filter { !$0.always }.map(\.name), always = on.filter(\.always).map(\.name)
+    let blocking = on.filter { !$0.isDirect }
+    let guarded = blocking.filter { !$0.always }.map(\.name), always = blocking.filter(\.always).map(\.name)
     var parts: [String] = []
     if !guarded.isEmpty {
         let names = guarded.joined(separator: ", ")
@@ -94,5 +161,13 @@ func rulesSummary(rules: [BlockRule], network: TrustedNetwork, trusted: TrustedI
         }
     }
     if !always.isEmpty { parts.append("\(always.joined(separator: ", ")): always blocked") }
+    let directNames = on.filter(\.isDirect).map(\.name).joined(separator: ", ")
+    if !directNames.isEmpty {
+        if let d = direct {
+            parts.append("\(directNames): direct (\(d.count) address\(d.count == 1 ? "" : "es") around the VPN, \(d.interface))")
+        } else {
+            parts.append("\(directNames): direct once a VPN is up")
+        }
+    }
     return parts.joined(separator: " · ")
 }

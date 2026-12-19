@@ -43,4 +43,29 @@ func runRulesTests() {
     var off = claude
     off.enabled = false
     checkEqual(rulesSummary(rules: [off], network: net, trusted: nil), "No rules are on.", "all off")
+
+    // Direct rules: around the VPN.
+    let d = directTargets("*.ir .Example.org https://*.shop.example.com/x site.example.com 203.0.113.0/24 2001:db8::1 *.ir")
+    checkEqual(d.exact, ["site.example.com", "203.0.113.0/24", "2001:db8::1"], "direct: names and addresses")
+    checkEqual(d.suffixes, ["ir", "example.org", "shop.example.com"], "direct: suffixes, each once")
+    checkEqual(directTargets("*.203.0.113.7 * . *.").suffixes, [], "an address or nothing is not a suffix")
+    checkEqual(ruleTargetList("*.ir a.example.com", direct: true), ["a.example.com", "*.ir"], "kept with the star")
+    checkEqual(ruleTargetList("*.ir a.example.com", direct: false), ["ir", "a.example.com"], "a blocking rule has no suffixes")
+    let iran = BlockRule(name: "Iran", enabled: true, always: false, targets: "*.ir\nsite.example.com 203.0.113.0/24", direct: true)
+    checkEqual(rulesConfig(rules: [ads, iran], network: TrustedNetwork()),
+               "always a.example.com\nalways ads.example.com\ndirect 203.0.113.0/24\ndirect site.example.com\nsuffix ir\n",
+               "direct rules are not blocked")
+    var iranOff = iran
+    iranOff.enabled = false
+    checkEqual(rulesConfig(rules: [iranOff], network: TrustedNetwork()), "\n", "a direct rule that is off")
+    let old = try? JSONDecoder().decode([BlockRule].self, from: Data(#"[{"name":"A","enabled":true,"always":true,"targets":"a.example.com"}]"#.utf8))
+    checkEqual(old?.first?.isDirect, false, "rules saved before direct existed still load")
+    let ripe = #"{"data":{"resources":{"asn":["1"],"ipv4":["203.0.113.0/24","198.51.100.0-198.51.100.9","x; rm"],"ipv6":["2001:db8::/32"]}}}"#
+    checkEqual(countryRanges(fromRIPE: Data(ripe.utf8)), ["203.0.113.0/24", "2001:db8::/32"], "a country's ranges, only well formed ones")
+    checkEqual(countryRanges(fromRIPE: Data("<html>".utf8)), [], "not an answer")
+    checkEqual(parseDirectState("on en0 12\n"), DirectState(interface: "en0", count: 12), "direct state")
+    checkEqual(parseDirectState("idle\n"), nil, "no VPN up")
+    checkEqual(rulesSummary(rules: [trace, iran], network: net, trusted: nil, direct: DirectState(interface: "en0", count: 1)),
+               "Trace: always blocked · Iran: direct (1 address around the VPN, en0)", "direct in the status line")
+    checkEqual(rulesSummary(rules: [iran], network: net, trusted: nil), "Iran: direct once a VPN is up", "direct without a VPN")
 }

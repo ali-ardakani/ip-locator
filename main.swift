@@ -820,6 +820,8 @@ final class RulesListController: NSObject, NSTableViewDataSource, NSTableViewDel
     let table = NSTableView()
     private var editName: NSTextField?
     private var editTargets: NSTextView?
+    private var editWhen: NSPopUpButton?
+    private var editHint: NSTextField?
 
     init(rules: [BlockRule], onChange: @escaping ([BlockRule]) -> Void) {
         self.rules = rules
@@ -847,9 +849,10 @@ final class RulesListController: NSObject, NSTableViewDataSource, NSTableViewDel
         let name = NSTextField(labelWithString: rule.name)
         name.font = .systemFont(ofSize: 13, weight: .medium)
         name.lineBreakMode = .byTruncatingTail
-        let count = ruleTargets(rule.targets).count
+        let count = ruleTargetList(rule.targets, direct: rule.isDirect).count
         let detail = NSTextField(labelWithString:
-            (rule.always ? "always blocked" : "blocked off the trusted network") + " · \(count) address\(count == 1 ? "" : "es")")
+            (rule.isDirect ? "direct, around the VPN" : rule.always ? "always blocked" : "blocked off the trusted network")
+            + " · \(count) address\(count == 1 ? "" : "es")")
         detail.font = .systemFont(ofSize: 11)
         detail.textColor = .secondaryLabelColor
         detail.lineBreakMode = .byTruncatingTail
@@ -880,6 +883,27 @@ final class RulesListController: NSObject, NSTableViewDataSource, NSTableViewDel
         if row >= 0, row < rules.count { edit(row) }
     }
 
+    /// Iran's address ranges, for a direct rule: sites in Iran then see your own IP, not the VPN's.
+    @objc func fillIran() {
+        var req = URLRequest(url: countryRangesURL("IR"))
+        req.timeoutInterval = 20
+        let done = DispatchSemaphore(value: 0)
+        var ranges: [String] = []
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data { ranges = countryRanges(fromRIPE: data) }
+            done.signal()
+        }.resume()
+        done.wait()
+        guard !ranges.isEmpty else {
+            editHint?.stringValue = "Could not get Iran's address ranges from stat.ripe.net. Try again."
+            editHint?.textColor = .systemRed
+            return
+        }
+        editTargets?.string = ranges.joined(separator: "\n")
+        editWhen?.selectItem(at: 2)
+        if editName?.stringValue.isEmpty == true { editName?.stringValue = "Iran" }
+    }
+
     @objc func fillClaude() {
         editTargets?.string = claudePresetTargets
         if editName?.stringValue.isEmpty == true { editName?.stringValue = "Claude" }
@@ -890,8 +914,8 @@ final class RulesListController: NSObject, NSTableViewDataSource, NSTableViewDel
         let name = NSTextField(string: rule.name)
         name.placeholderString = "Name, like Claude"
         let when = NSPopUpButton()
-        when.addItems(withTitles: ["Block unless on the trusted network", "Always block"])
-        when.selectItem(at: rule.always ? 1 : 0)
+        when.addItems(withTitles: ["Block unless on the trusted network", "Always block", "Go direct, around the VPN"])
+        when.selectItem(at: rule.isDirect ? 2 : rule.always ? 1 : 0)
         let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 120))
         text.string = rule.targets
         text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
@@ -907,14 +931,20 @@ final class RulesListController: NSObject, NSTableViewDataSource, NSTableViewDel
         scroll.borderType = .bezelBorder
         let hint = NSTextField(wrappingLabelWithString:
             "Host names, IP addresses or ranges (203.0.113.0/24), one per line or separated by spaces. "
-            + "A host name does not cover its subdomains: list each one.")
+            + "A host name does not cover its subdomains: list each one. "
+            + "In a direct rule, *.example.com or *.ir covers every name under it.")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
         hint.preferredMaxLayoutWidth = 380
         let preset = NSButton(title: "Fill In Claude / Anthropic", target: self, action: #selector(fillClaude))
+        let iran = NSButton(title: "Fill In Iran's Address Ranges (direct)", target: self, action: #selector(fillIran))
         editName = name
         editTargets = text
-        let stack = NSStackView(views: [name, when, scroll, hint, preset])
+        editWhen = when
+        editHint = hint
+        let presets = NSStackView(views: [preset, iran])
+        presets.spacing = 8
+        let stack = NSStackView(views: [name, when, scroll, hint, presets])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -936,13 +966,17 @@ final class RulesListController: NSObject, NSTableViewDataSource, NSTableViewDel
         let answer = a.runModal()
         editName = nil
         editTargets = nil
+        editWhen = nil
+        editHint = nil
         guard answer == .alertFirstButtonReturn else { return }
-        let targets = ruleTargets(text.string)
+        let direct = when.indexOfSelectedItem == 2
+        let targets = ruleTargetList(text.string, direct: direct)
         guard !targets.isEmpty else { return }
         var new = rule
         let typed = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         new.name = typed.isEmpty ? targets[0] : typed
         new.always = when.indexOfSelectedItem == 1
+        new.direct = direct ? true : nil
         new.targets = targets.joined(separator: "\n")
         if let index { rules[index] = new } else { rules.append(new) }
         table.reloadData()
@@ -1081,6 +1115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     /// The helper has this app's rules loaded.
     var rulesLoaded = false
     var rulesTrusted: TrustedInterface?
+    var rulesDirect: DirectState?
     let rulesKeepBox = NSButton(checkboxWithTitle: "Keep the rules in force after IP Guard quits and after a restart",
                                 target: nil, action: nil)
     var rulesBusy = false
@@ -1787,7 +1822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
         rulesStatus.font = .systemFont(ofSize: 12, weight: .medium)
         let note = NSTextField(wrappingLabelWithString:
             "The trusted network is the VPN whose tunnel address starts as given (and carries all traffic), or the "
-            + "Wi-Fi or Ethernet whose DHCP lease matches. Blocking goes by IP address. "
+            + "Wi-Fi or Ethernet whose DHCP lease matches. Blocking and direct routes go by IP address. "
             + "Traffic through a proxy-mode VPN is not seen.")
         note.font = .systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
@@ -1828,7 +1863,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     var rulesText: String {
         if !rulesProblem.isEmpty { return rulesProblem }
         if rules.contains(where: \.enabled), !rulesLoaded { return rulesBusy ? "Loading the rules…" : "The rules are not in force." }
-        return rulesSummary(rules: rules, network: trustedNetwork, trusted: rulesTrusted)
+        return rulesSummary(rules: rules, network: trustedNetwork, trusted: rulesTrusted, direct: rulesDirect)
             + (rulesLoaded && rulesKeep ? " · kept after quitting" : "")
     }
 
@@ -1912,6 +1947,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTabV
     /// What the helper last decided: on the trusted network or not.
     func rulesReadState() {
         rulesTrusted = parseRulesState((try? String(contentsOfFile: rulesStateDir + "/state", encoding: .utf8)) ?? "")
+        rulesDirect = parseDirectState((try? String(contentsOfFile: rulesStateDir + "/direct-state", encoding: .utf8)) ?? "")
         rulesRender()
     }
 

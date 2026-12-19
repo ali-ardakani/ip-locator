@@ -17,7 +17,7 @@ A small macOS app that keeps your Mac from going online with an Iranian IP (**Gu
 - Minimize it to the Dock (`–`), or move it to the menu bar (⋯ → **Move to Menu Bar**). The menu bar icon's menu shows the same details plus live download and upload speed. A lock beside the icon shows the app's own VPN: green while connected, yellow while it connects or reconnects.
 - **Guard**: while your IP is in Iran, block the whole internet or close the apps you choose (see below).
 - **VPN**: Cisco AnyConnect servers, with Microsoft ADFS sign-in and 2FA codes filled in for you (see below).
-- **Rules**: block the addresses you choose, always or whenever the Mac is not on a network you trust, such as your company's VPN or Wi-Fi (see below).
+- **Rules**: block the addresses you choose, always or whenever the Mac is not on a network you trust, such as your company's VPN or Wi-Fi; or send addresses direct, around the VPN (see below).
 - Settings (`⌘,`): **Reset Everything…** (start over as if never installed), whether the app opens when you log in, how it opens, whether it shows in the Dock (off: menu bar only), whether the menu bar icon is always there, and light, dark or system appearance.
 
 ## Install
@@ -123,10 +123,11 @@ sudo rm -rf /Library/PrivilegedHelperTools/iplocator-vpn /Library/PrivilegedHelp
 
 ## Rules
 
-Settings → **Rules** blocks addresses of your choice, apart from Guard and whatever your IP is. Each rule has a name, a list of host names, IP addresses or ranges (`203.0.113.0/24`), and one of two modes:
+Settings → **Rules** blocks addresses of your choice, or sends them around the VPN, apart from Guard and whatever your IP is. Each rule has a name, a list of host names, IP addresses or ranges (`203.0.113.0/24`), and one of three modes:
 
 - **Block unless on the trusted network**: reachable only while the Mac is on the network you trust, and only through it. For example, a service you may use from the company network but not from home.
 - **Always block**: never reachable.
+- **Go direct, around the VPN**: while a VPN carries the Mac's traffic, these addresses leave through the Wi-Fi or Ethernet below it instead (see "Direct rules").
 
 The **trusted network** is set once, below the list:
 
@@ -140,6 +141,19 @@ The **trusted network** is set once, below the list:
 - A blocked connection is refused at once: besides the `pf` rules, each blocked address gets a reject route. (Through some VPN tunnels the firewall's own refusal never arrives, and the connection would hang until it times out.)
 - Traffic that goes through a proxy-mode VPN is not seen: the rules only see the proxy's address.
 - The first time, macOS asks for your password once, for the same firewall helper Guard uses. The rules are kept in `/var/db/iplocator-rules`.
+
+### Direct rules
+
+A direct rule takes the same host names, addresses and ranges, and also **every name under a domain**: `*.example.com`, or `*.ir` for a whole top-level domain.
+
+- **Add…** can fill in Iran's address ranges (asked of RIPE, stat.ripe.net, when you click; about 2,500 ranges): sites in Iran then see your own IP while everything else stays in the VPN. The list is as of that day; fill it in again to refresh it. A service that only accepts the VPN's address and sits in such a range stops working: leave it out, or turn the rule off.
+- While a VPN tunnel is the default route, each address gets a route to the router of the Wi-Fi or Ethernet below, so it does not enter the tunnel. With no VPN up the routes are taken away. The site sees your real IP, not the VPN's.
+- Names under a `*.` domain cannot be looked up ahead. A second LaunchDaemon (`local.ipguard.direct`, only while such a rule is on) reads the DNS answers that arrive from the Mac's own DNS servers and routes the addresses of matching names at once; they are remembered in `/var/db/iplocator-rules/learned`. The very first connection to a name can still go through the VPN (it starts before the route is there): try again. Names resolved by a browser's own secure DNS (DNS over HTTPS), or still in the DNS cache from before, are not seen.
+- Only public addresses are routed: a name that the VPN's DNS answers with a private address stays inside the VPN.
+- IPv6: when the VPN carries IPv6 and the network below has none, the direct addresses' IPv6 is refused, so programs use IPv4, which is direct.
+- An address that a blocking rule blocks stays blocked.
+- With Guard on, on an Iranian network, the direct addresses are let out as well: you chose them to go out with your own IP.
+- The DNS question itself still goes to the VPN's DNS server.
 
 To remove the rules by hand:
 
@@ -159,7 +173,7 @@ sudo /Library/PrivilegedHelperTools/iplocator-firewall rules-off
 - `VPN/Rules.swift`, `VPN/LoginItem.swift`: the rules handed to the firewall helper, and the LaunchAgent for opening at login.
 - `VPN/`: TOTP codes, 2FA import (text, `otpauth://`, Google Authenticator export QR, camera), the Secure Enclave secret store, ADFS sign-in, openconnect output.
 - `keychain/`: `IPGuardKeychain`, used only to move VPN secrets saved by older versions out of the Keychain.
-- `firewall.sh`: the firewall helper, for Guard and for Rules (`rules-set`, `rules-run`, `rules-show`, `rules-off`).
+- `firewall.sh`: the firewall helper, for Guard and for Rules (`rules-set`, `rules-run`, `rules-show`, `rules-off`, `direct-watch`).
 - `iplocator-vpn-root`: the VPN helper.
 - `bundle-openconnect.sh`: puts openconnect and its libraries into the app.
 - `build.sh`: builds the app, its icon, the optional login item and the release files.
