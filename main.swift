@@ -604,7 +604,9 @@ func runHelper(_ args: [String], input: String? = nil) -> (ok: Bool, out: String
     if let stdin { p.standardInput = stdin }
     do { try p.run() } catch { return (false, "\(error)") }
     if let stdin, let input {
-        stdin.fileHandleForWriting.write(Data(input.utf8))
+        // sudo can exit without reading (no sudoers rule): the write must fail, not kill the app with SIGPIPE.
+        signal(SIGPIPE, SIG_IGN)
+        try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
         try? stdin.fileHandleForWriting.close()
     }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()

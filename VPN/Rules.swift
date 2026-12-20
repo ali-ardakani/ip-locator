@@ -77,7 +77,9 @@ func ruleTargets(_ text: String) -> [String] {
         if let scheme = t.range(of: "://") { t = String(t[scheme.upperBound...]) }
         let isAddress = t.contains(":") && !t.contains(".") || t.split(separator: ":").count > 2  // IPv6
             || t.split(separator: "/").first.map { $0.allSatisfy { $0.isNumber || $0 == "." } } == true
-        if !isAddress {
+        if isAddress {
+            guard isWellFormedAddress(t) else { continue }
+        } else {
             if let slash = t.firstIndex(of: "/") { t = String(t[..<slash]) }
             if let colon = t.firstIndex(of: ":") { t = String(t[..<colon]) }
             while t.hasPrefix("*") || t.hasPrefix(".") { t.removeFirst() }
@@ -111,6 +113,20 @@ func ruleTargetList(_ text: String, direct: Bool) -> [String] {
     guard direct else { return ruleTargets(text) }
     let d = directTargets(text)
     return d.exact + d.suffixes.map { "*." + $0 }
+}
+
+/// An IPv4 or IPv6 address, or a range of one, that pf takes: one that is not (300.1.1.1, 1.2.3.4/40) would make
+/// the helper's whole table fail to load, and not one rule would be in force.
+func isWellFormedAddress(_ t: String) -> Bool {
+    let parts = t.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+    var v4 = in_addr(), v6 = in6_addr()
+    let isV4 = inet_pton(AF_INET, parts[0], &v4) == 1
+        && !parts[0].split(separator: ".").contains { $0.count > 1 && $0.hasPrefix("0") }  // as the helper: no 010
+    guard isV4 || !parts[0].contains(".") && inet_pton(AF_INET6, parts[0], &v6) == 1 else { return false }
+    guard parts.count == 2 else { return true }
+    guard (1...3).contains(parts[1].count), parts[1].allSatisfy(\.isASCII), parts[1].allSatisfy(\.isNumber),
+          let len = Int(parts[1]) else { return false }
+    return len <= (isV4 ? 32 : 128)
 }
 
 /// The rules in force as the firewall helper reads them (`rules-set`, on stdin): the trusted network, then one

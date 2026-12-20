@@ -87,6 +87,24 @@ unblock() {
 host_ok() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]; }
 prefix_ok() { [[ $1 =~ ^[0-9A-Fa-f.:]{1,40}$ ]]; }
 
+# An address or range pf will take: ip_ok lets 300.1.1.1, 1.2.3.4/40 or dead:beef through, and pf then refuses
+# the whole table, so not one rule would be in force.
+addr_ok() {
+  local a=${1%/*} len="" o max=32 h='[0-9a-fA-F]{1,4}' l r n
+  if [[ $1 == */* ]]; then len=${1##*/}; [[ $len =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1; fi
+  if [[ $a =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]]; then
+    for o in ${a//./ }; do (( o <= 255 )) || return 1; done
+  else
+    max=128
+    if [[ $a == *::* ]]; then l=${a%%::*}; r=${a#*::}; else l=$a; r=""; fi
+    [[ $l =~ ^($h(:$h)*)?$ && $r =~ ^($h(:$h)*)?$ ]] || return 1
+    n=$(( ${#l} ? $(tr -cd : <<< "$l" | wc -c) + 1 : 0 ))
+    n=$(( n + (${#r} ? $(tr -cd : <<< "$r" | wc -c) + 1 : 0) ))
+    if [[ $a == *::* ]]; then (( n <= 7 )) || return 1; else (( n == 8 )) || return 1; fi
+  fi
+  [[ -z $len ]] || (( len <= max ))
+}
+
 # Public addresses only. A filtering DNS answers with private ones (10.10.34.x in Iran); blocking those
 # would block the local network or the VPN's own range.
 is_public() {
@@ -133,8 +151,12 @@ rules_list() {
   done | sort -u
 }
 
-# Looks every host name up, all at once, and adds the answers to the ones seen before: a failed lookup, or a
-# name that answers differently each time, never takes an address out of the block. True when something is new.
+# Looks every host name up, all at once, and adds the answers to the ones seen before ("<name> <ip> <last seen>"):
+# a failed lookup, or a name that answers differently each time, never takes an address out of the block. An
+# address a name that did answer has not given for a day is forgotten, so names on a shared CDN do not pile up
+# other sites' addresses. True when the addresses changed.
+RESOLVE_EVERY=300
+RESOLVE_KEEP=86400
 rules_resolve() {
   local tmp t i=0 before ip
   tmp=$(mktemp -d) || return 1
@@ -149,13 +171,25 @@ rules_resolve() {
     ) &
   done
   wait
-  before=""
-  [[ -f $RULES_CACHE ]] && before=$(cksum < "$RULES_CACHE")
-  cat "$RULES_CACHE" "$tmp"/* 2>/dev/null | sort -u | tail -n 4000 > "$RULES_CACHE.tmp"
+  touch "$RULES_CACHE"
+  before=$(awk '{ print $1, $2 }' "$RULES_CACHE" | sort -u | cksum)
+  cat "$tmp"/[0-9]* 2>/dev/null > "$tmp/new"
+  awk -v now="$(date +%s)" -v keep="$RESOLVE_KEEP" '
+    FILENAME == ARGV[1] { seen[$1 " " $2] = 1; answered[$1] = 1; next }
+    ($1 " " $2) in seen { next }
+    !($1 in answered) || $3 + keep > now { print $1, $2, $3 + 0 }
+    END { for (k in seen) print k, now }' "$tmp/new" "$RULES_CACHE" | sort -k3,3n | tail -n 4000 | sort > "$RULES_CACHE.tmp"
   mv "$RULES_CACHE.tmp" "$RULES_CACHE"
   chmod 644 "$RULES_CACHE"
   rm -rf "$tmp"
-  [[ $before != "$(cksum < "$RULES_CACHE")" ]]
+  [[ $before != "$(awk '{ print $1, $2 }' "$RULES_CACHE" | sort -u | cksum)" ]]
+}
+
+# Looking the names up every 10 s would be some 240,000 DNS queries a day for the Claude preset: only every
+# RESOLVE_EVERY seconds, and at once when the network's DNS changed (a VPN going up or down rewrites resolv.conf).
+rules_resolve_due() {
+  [[ -f $RULES_CACHE && ! /var/run/resolv.conf -nt $RULES_CACHE ]] || return 0
+  (( $(date +%s) - $(stat -f %m "$RULES_CACHE") >= RESOLVE_EVERY ))
 }
 
 # The pf rules for the network the Mac is on now. $1: the trusted interface, or empty.
@@ -181,6 +215,9 @@ rules_route() {  # $1 = add or delete, $2 = an address or a range
   if [[ $1 == add ]]; then
     route -qn add $fam $kind "$2" "$gw" -reject >/dev/null 2>&1
   else
+    # Only a reject route is ours: when the add found a route already there (a VPN's), it set nothing, and the
+    # delete, which does not look at the gateway, would take that route away.
+    route -n get $fam $kind "$2" 2>/dev/null | grep -q 'flags:.*REJECT' || return 0
     route -qn delete $fam $kind "$2" "$gw" >/dev/null 2>&1
   fi
   return 0
@@ -503,7 +540,7 @@ rules-set)
     case $key in
       vpn|server) prefix_ok "$value" ;;
       domain) host_ok "$value" ;;
-      always|guarded|direct) ip_ok "$value" || host_ok "$value" ;;
+      always|guarded|direct) if ip_ok "$value" || [[ $value =~ ^[0-9.]+$ ]]; then addr_ok "$value"; else host_ok "$value"; fi ;;
       suffix) host_ok "$value" ;;
       *) false ;;
     esac && echo "$key $value" >> "$tmp"
@@ -572,7 +609,7 @@ rules-run)
   [[ $(id -u) -eq 0 ]] || { echo "run as root" >&2; exit 1; }
   # First with the addresses already known (at once), then again if a lookup found new ones.
   rules_load
-  if rules_resolve; then rules_load; fi
+  if rules_resolve_due && rules_resolve; then rules_load; fi
   exit 0
   ;;
 rules-show)

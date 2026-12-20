@@ -9,6 +9,8 @@ func runRulesTests() {
     checkEqual(ruleTargets("203.0.113.0/24 203.0.113.7 2001:db8::/48 2001:db8::1"),
                ["203.0.113.0/24", "203.0.113.7", "2001:db8::/48", "2001:db8::1"], "addresses and ranges as they are")
     checkEqual(ruleTargets("a.example.com a.example.com"), ["a.example.com"], "each once")
+    checkEqual(ruleTargets("300.1.1.1 1.2.3.4/40 1.2.3 dead:beef 2001:db8::/129 010.1.1.1 203.0.113.9/32 ::1"),
+               ["203.0.113.9/32", "::1"], "addresses pf would refuse are left out")
     checkEqual(ruleTargets("bad_name! $(rm) ; --flag"), [], "nothing that is not a host name")
     checkEqual(ruleTargets(""), [], "empty")
     check(ruleTargets(claudePresetTargets).contains("api.anthropic.com"), "the preset has host names")
