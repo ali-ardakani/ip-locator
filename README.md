@@ -18,7 +18,7 @@ A small macOS app that keeps your Mac from going online with an Iranian IP (**Gu
 - **Guard**: while your IP is in Iran, block the whole internet or close the apps you choose (see below).
 - **VPN**: Cisco AnyConnect servers, with Microsoft ADFS sign-in and 2FA codes filled in for you (see below).
 - **Rules**: block the addresses you choose, always or whenever the Mac is not on a network you trust, such as your company's VPN or Wi-Fi; or send addresses direct, around the VPN (see below).
-- Settings (`⌘,`): **Reset Everything…** (start over as if never installed), whether the app opens when you log in, how it opens, whether it shows in the Dock (off: menu bar only), whether the menu bar icon is always there, and light, dark or system appearance.
+- Settings (`⌘,`): **Reset Everything…** (start over as if never installed), debug mode (the Guard and VPN logs, off by default), whether the app opens when you log in, how it opens, whether it shows in the Dock (off: menu bar only), whether the menu bar icon is always there, and light, dark or system appearance.
 
 ## Install
 
@@ -79,9 +79,9 @@ The button shows a shield: an outline when off, blue with ✓ while it protects,
 
 - **Every network change pauses the internet** (Wi-Fi switch, VPN or its proxy on or off) until the new IP is known, usually 1–2 seconds, so nothing slips out in between.
 - **What stays open while blocked**: VPN tunnels, your local network (router, printers, AirDrop), DNS and DHCP, a few IP lookup services (so the app sees when your IP leaves Iran), and your VPN servers. The servers your VPN apps connect to are learned by themselves, so you can turn a VPN on while blocked: any app built on macOS's VPN framework (V2Box, Happ, WireGuard, Outline, Hiddify and the like: anything with a packet tunnel or app proxy extension) and the usual cores (V2Ray/Xray, sing-box, Clash/mihomo, Hysteria, OpenVPN and similar). While one of them runs, a new connection to a closed address waits instead of failing at once; when it is a VPN app connecting, its server is opened within a second or two and the next try gets through. Add more under ⋯ → **VPN Servers to Keep Open…**. The VPN from Settings and its sign-in pages stay open too, so it can reconnect while blocked: a sign-in page the VPN sends you to is opened as soon as a sign-in tries to reach it.
-- **On an Iranian network** the IP lookup services are filtered and do not answer. The app then recognizes Iran by its DNS filter (filtered sites resolve to `10.10.34.x`).
+- **On an Iranian network** the IP lookup services are filtered and do not answer. The app then recognizes Iran by its DNS filter (filtered sites resolve to `10.10.34.x`). That says where the network is, not your IP: when no IP is found (the connection is down), the window shows "No internet" or "Internet blocked · Iranian network", never "Iran IP".
 - The first time, macOS asks for your password once: the app installs a small helper, `/Library/PrivilegedHelperTools/iplocator-firewall`, and a sudoers rule, `/etc/sudoers.d/iplocator`.
-- Quitting the app or restarting the Mac lifts the block. What it decided and why is written to `~/Library/Logs/IP Guard.log`.
+- Quitting the app or restarting the Mac lifts the block. With **Debug mode** on (Settings → General), what it decided and why is written to `~/Library/Logs/IP Guard.log`; it is off by default, so the app does not keep writing to the disk.
 
 If you ever need the internet back by hand:
 
@@ -107,7 +107,7 @@ For Cisco AnyConnect servers (as openconnect speaks it). Sign-in works two ways:
 
 If the VPN drops on its own (the server ends the session, the network goes away), it reconnects by itself, without Touch ID: after 5, 15 and 30 seconds, then every minute, up to 10 tries. It never reconnects after you disconnect it, and it stops at once if the server refuses your password or 2FA code, so retries cannot lock your account. Click the button while it waits to stop it, or untick **Reconnect** in Settings → VPN.
 
-Your password and 2FA secret are locked with Touch ID: they are encrypted with a key kept in your Mac's Secure Enclave, which only your fingerprint (or Mac password) unlocks, so no other program can read them and macOS never asks for your Keychain password. The Touch ID you give to connect is the only prompt; after that they stay in memory until the app quits, so the VPN can reconnect by itself. After the app restarts, a dropped VPN waits for your click (Touch ID). Secrets saved by an older version move over by themselves the first time you connect. The log is at ⋯ → **Show VPN Log**.
+Your password and 2FA secret are locked with Touch ID: they are encrypted with a key kept in your Mac's Secure Enclave, which only your fingerprint (or Mac password) unlocks, so no other program can read them and macOS never asks for your Keychain password. The Touch ID you give to connect is the only prompt; after that they stay in memory until the app quits, so the VPN can reconnect by itself. After the app restarts, a dropped VPN waits for your click (Touch ID). Secrets saved by an older version move over by themselves the first time you connect. With **Debug mode** on (Settings → General), the VPN's output is written to `~/Library/Logs/IP Guard - VPN.log` (⋯ → **Show VPN Log**). It is off by default: then nothing is written to the disk, and a failed sign-in still shows why on the button.
 
 How it is put together:
 
